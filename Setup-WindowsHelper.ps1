@@ -14,8 +14,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
-$TraySource = Join-Path $TargetDir 'release\sysmon_tray.exe'
-$DiskSource = Join-Path $TargetDir 'release\diskhound.exe'
+$BuiltTraySource = Join-Path $TargetDir 'release\sysmon_tray.exe'
+$PackagedTraySource = Join-Path $RepoRoot 'sysmon_tray.exe'
+$TraySource = if (Test-Path $BuiltTraySource) { $BuiltTraySource } else { $PackagedTraySource }
+$BuiltDiskSource = Join-Path $TargetDir 'release\diskhound.exe'
+$PackagedDiskSource = Join-Path $RepoRoot 'diskhound.exe'
+$DiskSource = if (Test-Path $BuiltDiskSource) { $BuiltDiskSource } else { $PackagedDiskSource }
 $TrayExe = Join-Path $InstallDir 'sysmon_tray.exe'
 
 if (-not $NoBuild) {
@@ -43,8 +47,9 @@ foreach ($p in $existing) {
 }
 Start-Sleep -Milliseconds 500
 
-Copy-Item $TraySource $TrayExe -Force
-if (Test-Path $DiskSource) { Copy-Item $DiskSource (Join-Path $InstallDir 'diskhound.exe') -Force }
+if ($TraySource -ne $TrayExe) { Copy-Item $TraySource $TrayExe -Force }
+$diskTarget = Join-Path $InstallDir 'diskhound.exe'
+if ((Test-Path $DiskSource) -and ($DiskSource -ne $diskTarget)) { Copy-Item $DiskSource $diskTarget -Force }
 foreach ($extra in @('diskhound.exe.manifest', 'diskhound.ico')) {
     $src = Join-Path $RepoRoot $extra
     if (Test-Path $src) { Copy-Item $src (Join-Path $InstallDir $extra) -Force }

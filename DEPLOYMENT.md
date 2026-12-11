@@ -24,11 +24,19 @@ From a Windows checkout of this repository:
 powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1
 ```
 
-This builds `sysmon_tray.exe`, also builds `diskhound.exe` when the local Rust
-linker has the required Windows import libraries, installs under
-`C:\Tools\diskhound` by default, copies ScrollShot runtime files, creates a
-per-user Startup shortcut, adds a Start Menu recovery shortcut, and launches the
-tray. For elevated CPU-temperature mode, run PowerShell as Administrator and use:
+From a portable package that already contains `sysmon_tray.exe` beside the
+script, Rust/cargo is not needed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -NoBuild
+```
+
+From source this builds `sysmon_tray.exe` and also builds `diskhound.exe` when
+the local Rust linker has the required Windows import libraries. In either mode
+it installs under `C:\Tools\diskhound` by default, copies ScrollShot runtime
+files, creates a per-user Startup shortcut, adds a Start Menu recovery
+shortcut, and launches the tray. For elevated CPU-temperature mode, run
+PowerShell as Administrator and use:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -Elevated
