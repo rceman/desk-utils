@@ -26,7 +26,10 @@ powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1
 
 From a portable package that already contains `sysmon_tray.exe` beside the
 script, Rust/cargo is not needed: unzip it and double-click
-`Install-DeskUtils.cmd`. The command-line equivalent is:
+`Install-DeskUtils.cmd`. The full portable package also carries VideoToolkit
+and ffmpeg under `tools\video_toolkit`, so the VideoToolkit and DTS-to-AC3
+actions work relative to the install directory instead of requiring a separate
+`C:\Tools\VideoToolkit` layout. The command-line equivalent is:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -NoBuild

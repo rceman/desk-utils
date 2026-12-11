@@ -231,6 +231,15 @@ class DTStoAC3Converter:
 
     def find_ffmpeg(self):
         path = shutil.which("ffmpeg")
+        bundled = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "video_toolkit",
+                "ffmpeg",
+                "ffmpeg.exe",
+            )
+        )
         localappdata = os.environ.get("LOCALAPPDATA", "")
         winget_matches = glob.glob(
             os.path.join(
@@ -244,7 +253,7 @@ class DTStoAC3Converter:
             ),
             recursive=True,
         )
-        candidates = [path] + winget_matches + [
+        candidates = [bundled, path] + winget_matches + [
             r"C:\Program Files\FFmpeg\bin\ffmpeg.exe",
             r"C:\ffmpeg\bin\ffmpeg.exe",
         ]

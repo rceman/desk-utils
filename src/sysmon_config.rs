@@ -98,7 +98,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            config_version: 2,
+            config_version: 3,
             widget: WidgetConfig::default(),
             integrations: vec![
                 IntegrationConfig {
@@ -147,7 +147,7 @@ impl Default for TrayConfig {
                 ActionConfig {
                     id: "video-toolkit".into(),
                     label: "Open VideoToolkit".into(),
-                    path: r"C:\Tools\VideoToolkit\VideoToolkit.exe".into(),
+                    path: r"{exe_dir}\tools\video_toolkit\VideoToolkit.exe".into(),
                     ..ActionConfig::default()
                 },
                 ActionConfig {
@@ -175,6 +175,19 @@ fn migrate_config(cfg: &mut TrayConfig) -> bool {
             }
         }
         cfg.config_version = 2;
+        changed = true;
+    }
+    if cfg.config_version < 3 {
+        if let Some(action) = cfg
+            .actions
+            .iter_mut()
+            .find(|action| action.id == "video-toolkit")
+        {
+            if action.path.eq_ignore_ascii_case(r"C:\Tools\VideoToolkit\VideoToolkit.exe") {
+                action.path = r"{exe_dir}\tools\video_toolkit\VideoToolkit.exe".into();
+            }
+        }
+        cfg.config_version = 3;
         changed = true;
     }
     changed
@@ -218,11 +231,16 @@ mod tests {
         std::fs::write(&base, "\u{feff}{\"widget\":{\"width\":555}}").unwrap();
         let parsed = load_or_default(base.to_str().unwrap());
         assert_eq!(parsed.widget.width, 555);
-        assert_eq!(parsed.config_version, 2);
+        assert_eq!(parsed.config_version, 3);
         assert!(parsed
             .actions
             .iter()
             .any(|action| action.id == "dts-to-ac3"));
+        assert!(parsed
+            .actions
+            .iter()
+            .any(|action| action.id == "video-toolkit"
+                && action.path == r"{exe_dir}\tools\video_toolkit\VideoToolkit.exe"));
 
         let mut edited = parsed.clone();
         edited.actions.retain(|action| action.id != "dts-to-ac3");

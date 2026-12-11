@@ -106,6 +106,15 @@ foreach ($tool in @('scrollshot', 'dts_to_ac3')) {
     }
 }
 
+# Portable packages may carry the full VideoToolkit runtime beside the tray.
+# It is binary/large, so it is not stored in the git repository itself.
+$videoToolkitSource = Join-Path $RepoRoot 'tools\video_toolkit'
+if (Test-Path (Join-Path $videoToolkitSource 'VideoToolkit.exe')) {
+    $videoToolkitTarget = Join-Path $InstallDir 'tools\video_toolkit'
+    New-Item -ItemType Directory -Force -Path $videoToolkitTarget | Out-Null
+    Copy-Item (Join-Path $videoToolkitSource '*') $videoToolkitTarget -Recurse -Force
+}
+
 # Keep the Worksnaps token out of source/config when requested: store it as a
 # per-user environment variable so the tray can read it after reboot/logon.
 if ($PersistWorksnapsKey) {
