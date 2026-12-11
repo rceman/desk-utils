@@ -8,10 +8,120 @@ import threading
 import re
 import glob
 import ctypes
+import base64
 
 STARTUPINFO = subprocess.STARTUPINFO()
 STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 STARTUPINFO.wShowWindow = subprocess.SW_HIDE
+FFMPEG_MISSING = (
+    "ffmpeg not found, or the available ffmpeg is user-writable while this "
+    "converter is elevated. Install ffmpeg machine-wide or run the converter non-elevated."
+)
+
+
+def is_elevated():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def standard_user_can_write_fast(path):
+    profile = os.environ.get("USERPROFILE", "")
+    if profile and os.path.abspath(path).lower().startswith(os.path.abspath(profile).lower() + os.sep):
+        return True
+    try:
+        output = subprocess.check_output(
+            ["icacls.exe", path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            startupinfo=STARTUPINFO,
+        )
+    except Exception:
+        return None
+
+    username = os.environ.get("USERNAME", "").lower()
+    userdomain = os.environ.get("USERDOMAIN", "").lower()
+    writable_principals = {
+        "everyone",
+        r"builtin\users",
+        r"nt authority\authenticated users",
+        username,
+        f"{userdomain}\\{username}",
+    }
+    saw_write_rule = False
+    for match in re.finditer(r"([^:\r\n]+):((?:\([^)]+\))+)", output):
+        principal = match.group(1).strip().lower()
+        rights = re.findall(r"\(([^)]*)\)", match.group(2))
+        if not rights:
+            continue
+        right = rights[-1].upper()
+        can_write = any(flag in right for flag in ("F", "M", "W", "D"))
+        if principal in writable_principals:
+            if can_write:
+                return True
+            saw_write_rule = True
+    return False if saw_write_rule else None
+
+
+def standard_user_can_write(path):
+    """Best-effort ACL check used only when this GUI itself is elevated."""
+    fast = standard_user_can_write_fast(path)
+    if fast is not None:
+        return fast
+    escaped_path = path.replace("'", "''")
+    ps_script = f"""
+$path = '{escaped_path}'
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Write-Output "USER=$user"
+foreach ($ace in (Get-Acl -LiteralPath $path).Access) {{
+    try {{
+        $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    }} catch {{
+        continue
+    }}
+    Write-Output "$sid|$($ace.FileSystemRights)|$($ace.AccessControlType)"
+}}
+"""
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    try:
+        output = subprocess.check_output(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            startupinfo=STARTUPINFO,
+        )
+    except Exception:
+        return True
+
+    user_sid = ""
+    standard_sids = {"S-1-1-0", "S-1-5-32-545", "S-1-5-11"}
+    write_markers = ("fullcontrol", "modify", "write", "delete", "changepermissions", "takeownership")
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("USER="):
+            user_sid = line[5:]
+            standard_sids.add(user_sid)
+            continue
+        parts = line.split("|")
+        if len(parts) != 3:
+            continue
+        sid, rights, access = parts
+        if sid in standard_sids and access.lower() == "allow":
+            if any(marker in rights.lower() for marker in write_markers):
+                return True
+    return False
+
+
+def ffmpeg_allowed_when_elevated(path):
+    return not is_elevated() or not standard_user_can_write(path)
 
 
 class DTStoAC3Converter:
@@ -88,13 +198,11 @@ class DTStoAC3Converter:
 
         if not self.ffmpeg_path:
             messagebox.showwarning(
-                "Warning", "ffmpeg not found! Please install it first."
+                "Warning", FFMPEG_MISSING
             )
 
     def find_ffmpeg(self):
         path = shutil.which("ffmpeg")
-        if path:
-            return path
         localappdata = os.environ.get("LOCALAPPDATA", "")
         winget_matches = glob.glob(
             os.path.join(
@@ -108,12 +216,12 @@ class DTStoAC3Converter:
             ),
             recursive=True,
         )
-        common_paths = winget_matches + [
+        candidates = [path] + winget_matches + [
             r"C:\Program Files\FFmpeg\bin\ffmpeg.exe",
             r"C:\ffmpeg\bin\ffmpeg.exe",
         ]
-        for p in common_paths:
-            if os.path.exists(p):
+        for p in candidates:
+            if p and os.path.exists(p) and ffmpeg_allowed_when_elevated(p):
                 return p
         return None
 
@@ -144,7 +252,7 @@ class DTStoAC3Converter:
             messagebox.showerror("Error", "Please select files first!")
             return
         if not self.ffmpeg_path:
-            messagebox.showerror("Error", "ffmpeg not found!")
+            messagebox.showerror("Error", FFMPEG_MISSING)
             return
 
         self.converting = True

@@ -94,6 +94,7 @@ be pinned in JSON if the API token can access multiple projects/users.
 
 - `powershell.exe` reachable from WSL; `cargo`/`rustc` on Windows PATH
 - Python/`pythonw.exe` on PATH for DTS-to-AC3; ScrollShot currently expects `C:\Program Files\Python312\pythonw.exe` (+ mss/Pillow/numpy)
+- For DTS-to-AC3 under elevated tray mode, ffmpeg must be in a machine-protected install location; user-profile WinGet ffmpeg is intentionally refused there to avoid elevated binary replacement
 - PawnIO installed (`C:\Program Files\PawnIO\PawnIOLib.dll`) for CPU temp
 - Admin rights for elevated tray mode (UAC prompt appears)
 
