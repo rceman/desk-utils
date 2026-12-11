@@ -1711,9 +1711,9 @@ unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                 }
                 save_settings();
                 let token_edit = GetDlgItem(hwnd, 204);
-                let mut token_buf = [0u16; 512];
-                GetWindowTextW(token_edit, token_buf.as_mut_ptr(), 512);
-                let token_end = token_buf.iter().position(|&c| c == 0).unwrap_or(512);
+                let mut token_buf = [0u16; 2048];
+                GetWindowTextW(token_edit, token_buf.as_mut_ptr(), 2048);
+                let token_end = token_buf.iter().position(|&c| c == 0).unwrap_or(2048);
                 let token = String::from_utf16_lossy(&token_buf[..token_end]);
                 save_worksnaps_token(&token);
                 for (id, cell) in [
@@ -1773,7 +1773,7 @@ fn open_settings(owner: HWND) {
             c.as_ptr(),
             wide("sysmon widget").as_ptr(),
             0x00CF_0000, // WS_OVERLAPPEDWINDOW
-            -2147483648, -2147483648, 280, 260,
+            -2147483648, -2147483648, 340, 260,
             owner, null_mut(), inst, null_mut(),
         );
         let font = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
@@ -1806,7 +1806,8 @@ fn open_settings(owner: HWND) {
             .map(|integration| integration.api_key.clone())
             .unwrap_or_default();
         mk(12, 124, 90, 20, "WRK token", "STATIC", 0, 0);
-        let token_edit = mk(110, 122, 145, 22, &token, "EDIT", 204, 0x800);
+        let token_edit = mk(110, 122, 205, 22, &token, "EDIT", 204, 0x800);
+        SendMessageW(token_edit, 0xC5, 1024, 0); // EM_LIMITTEXT
         SendMessageW(token_edit, 0xCC, '*' as usize, 0); // EM_SETPASSWORDCHAR
         mk(35, 164, 90, 26, "Apply", "BUTTON", 210, 0);
         mk(140, 164, 90, 26, "Close", "BUTTON", 211, 0);
