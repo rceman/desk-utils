@@ -18,9 +18,14 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 }
 if ($Elevated -and -not $AllowUserWritableElevated) {
     $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $fullInstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
     $isProtected = $false
     foreach ($root in $programFiles) {
-        if ($InstallDir.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { $isProtected = $true }
+        $fullRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+        if ($fullInstallDir.Equals($fullRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $fullInstallDir.StartsWith("$fullRoot\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isProtected = $true
+        }
     }
     if (-not $isProtected) {
         throw "Elevated setup refuses a user-writable InstallDir '$InstallDir'. Use the Program Files default or pass -AllowUserWritableElevated explicitly."
