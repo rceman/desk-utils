@@ -123,6 +123,7 @@ const ID_RESTART_ADMIN: usize = 6;
 const ID_WIDGET: usize = 7;
 const ID_OPEN_CONFIG: usize = 8;
 const ID_SETTINGS: usize = 9;
+const ID_WORKSNAPS_TOKEN: usize = 10;
 const ID_ACTION_BASE: usize = 1000;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -1665,6 +1666,23 @@ fn save_settings() {
     }
 }
 
+fn save_worksnaps_token(token: &str) {
+    let mut cfg = config_snapshot();
+    let Some(integration) = cfg
+        .integrations
+        .iter_mut()
+        .find(|integration| integration.kind == "worksnaps" || integration.id == "worksnaps")
+    else {
+        return;
+    };
+    integration.api_key = token.trim().to_string();
+    let _ = sysmon_config::save(&config_path(), &cfg);
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        *cache = Some(cfg);
+    }
+    INTEGRATION_REFRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     use std::sync::atomic::Ordering::Relaxed;
     match msg {
@@ -1692,6 +1710,12 @@ unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                     }
                 }
                 save_settings();
+                let token_edit = GetDlgItem(hwnd, 204);
+                let mut token_buf = [0u16; 512];
+                GetWindowTextW(token_edit, token_buf.as_mut_ptr(), 512);
+                let token_end = token_buf.iter().position(|&c| c == 0).unwrap_or(512);
+                let token = String::from_utf16_lossy(&token_buf[..token_end]);
+                save_worksnaps_token(&token);
                 for (id, cell) in [
                     (200i32, &W_WIDTH),
                     (201, &W_XOFF),
@@ -1749,7 +1773,7 @@ fn open_settings(owner: HWND) {
             c.as_ptr(),
             wide("sysmon widget").as_ptr(),
             0x00CF_0000, // WS_OVERLAPPEDWINDOW
-            -2147483648, -2147483648, 260, 220,
+            -2147483648, -2147483648, 280, 260,
             owner, null_mut(), inst, null_mut(),
         );
         let font = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
@@ -1774,8 +1798,18 @@ fn open_settings(owner: HWND) {
             mk(12, y, 90, 20, lbl, "STATIC", 0, 0);
             mk(110, y - 2, 60, 22, val, "EDIT", *id, 0x800);
         }
-        mk(30, 128, 90, 26, "Apply", "BUTTON", 210, 0);
-        mk(130, 128, 90, 26, "Close", "BUTTON", 211, 0);
+        let cfg = config_snapshot();
+        let token = cfg
+            .integrations
+            .iter()
+            .find(|integration| integration.kind == "worksnaps" || integration.id == "worksnaps")
+            .map(|integration| integration.api_key.clone())
+            .unwrap_or_default();
+        mk(12, 124, 90, 20, "WRK token", "STATIC", 0, 0);
+        let token_edit = mk(110, 122, 145, 22, &token, "EDIT", 204, 0x800);
+        SendMessageW(token_edit, 0xCC, '*' as usize, 0); // EM_SETPASSWORDCHAR
+        mk(35, 164, 90, 26, "Apply", "BUTTON", 210, 0);
+        mk(140, 164, 90, 26, "Close", "BUTTON", 211, 0);
         ShowWindow(h, 5);
         CFG_HWND.store(h as usize, Relaxed);
     }
@@ -2025,6 +2059,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(m, MF_STRING, ID_REFRESH, wide("Refresh").as_ptr());
     AppendMenuW(m, MF_STRING, ID_SETTINGS, wide("Widget settings").as_ptr());
+    AppendMenuW(m, MF_STRING, ID_WORKSNAPS_TOKEN, wide("Worksnaps API token").as_ptr());
     AppendMenuW(m, MF_STRING, ID_OPEN_CONFIG, wide("Open config").as_ptr());
     AppendMenuW(m, MF_STRING, ID_RESTART_ADMIN, wide("Restart (admin)").as_ptr());
     let wf = if WIDGET_ON.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 };
@@ -2081,7 +2116,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                 open_config_file(hwnd);
                 0
             }
-            ID_SETTINGS => {
+            ID_SETTINGS | ID_WORKSNAPS_TOKEN => {
                 open_settings(hwnd);
                 0
             }

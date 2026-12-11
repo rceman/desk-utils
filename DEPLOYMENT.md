@@ -25,7 +25,8 @@ powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1
 ```
 
 From a portable package that already contains `sysmon_tray.exe` beside the
-script, Rust/cargo is not needed:
+script, Rust/cargo is not needed: unzip it and double-click
+`Install-DeskUtils.cmd`. The command-line equivalent is:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -NoBuild
@@ -68,9 +69,11 @@ right-clicking it opens the same menu even when the icon is hidden.
 - `widget`: width/x-offset/font sizing; **Widget settings** writes back into
   the same JSON file.
 
-Worksnaps reads `WORKSNAPS_API_KEY` from the process/user environment first, or
-`api_key` in the `worksnaps` integration entry. To persist the token as a
-per-user environment variable during setup:
+Worksnaps reads `api_key` in the `worksnaps` integration entry first, or
+`WORKSNAPS_API_KEY` from the process/user environment when that field is empty.
+The easiest path is right-click widget/tray → **Worksnaps API token**, paste the
+token into the masked field, and click **Apply**; it is stored in the per-user
+JSON config. To persist the token as a per-user environment variable during setup:
 
 ```powershell
 $env:WORKSNAPS_API_KEY = '<token>'

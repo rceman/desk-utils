@@ -136,4 +136,4 @@ if ($Elevated) {
 
 Write-Host "DeskUtils installed to $InstallDir"
 Write-Host 'Right-click the tray icon -> Open config to edit actions/integrations.'
-Write-Host 'Worksnaps reads WORKSNAPS_API_KEY from the user environment, or api_key in sysmon_tray.json.'
+Write-Host 'For Worksnaps, right-click the tray widget -> Worksnaps API token, paste the token, and click Apply.'
