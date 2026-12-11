@@ -33,8 +33,8 @@ powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -NoBuild
 
 From source this builds `sysmon_tray.exe` and also builds `diskhound.exe` when
 the local Rust linker has the required Windows import libraries. In either mode
-it installs under `C:\Tools\diskhound` by default, copies ScrollShot runtime
-files, creates a per-user Startup shortcut, adds a Start Menu recovery
+it installs under `C:\Tools\diskhound` by default, copies ScrollShot and
+DTS-to-AC3 runtime files, creates a per-user Startup shortcut, adds a Start Menu recovery
 shortcut, and launches the tray. For elevated CPU-temperature mode, run
 PowerShell as Administrator and use:
 
@@ -58,8 +58,9 @@ right-clicking it opens the same menu even when the icon is hidden.
 
 - `actions`: custom shell actions shown at the top of the tray menu. Use
   `{exe_dir}`, `{home}`, or `%ENVVAR%` placeholders in paths. This is where
-  VideoToolkit, ScrollShot, diskhound, or any future Windows helper action is
-  added/removed/reordered.
+  VideoToolkit, ScrollShot, DTS-to-AC3, diskhound, or any future Windows helper
+  action is added/removed/reordered. New built-in actions are migrated into
+  existing configs once; deleting one permanently is safe after that migration.
 - `integrations`: account/status cells appended after the hardware cells.
   Supported `type` values: `devin`, `codex`, `worksnaps`. Duplicate an entry
   with a new `id`, `label`, cache path, or credentials path when adding another
@@ -92,7 +93,7 @@ be pinned in JSON if the API token can access multiple projects/users.
 ## Prerequisites
 
 - `powershell.exe` reachable from WSL; `cargo`/`rustc` on Windows PATH
-- Python at `C:\Program Files\Python312\pythonw.exe` (+ mss/Pillow/numpy)
+- Python/`pythonw.exe` on PATH for DTS-to-AC3; ScrollShot currently expects `C:\Program Files\Python312\pythonw.exe` (+ mss/Pillow/numpy)
 - PawnIO installed (`C:\Program Files\PawnIO\PawnIOLib.dll`) for CPU temp
 - Admin rights for elevated tray mode (UAC prompt appears)
 

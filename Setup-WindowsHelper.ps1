@@ -74,13 +74,15 @@ foreach ($extra in @('diskhound.exe.manifest', 'diskhound.ico')) {
     if (Test-Path $src) { Copy-Item $src (Join-Path $InstallDir $extra) -Force }
 }
 
-$toolTarget = Join-Path $InstallDir 'tools\scrollshot'
-New-Item -ItemType Directory -Force -Path $toolTarget | Out-Null
-$toolSource = Join-Path $RepoRoot 'tools\scrollshot'
-if (Test-Path $toolSource) {
-    Get-ChildItem $toolSource -File |
-        Where-Object { $_.Extension -in '.py', '.cmd', '.md' } |
-        ForEach-Object { Copy-Item $_.FullName (Join-Path $toolTarget $_.Name) -Force }
+foreach ($tool in @('scrollshot', 'dts_to_ac3')) {
+    $toolTarget = Join-Path $InstallDir "tools\$tool"
+    New-Item -ItemType Directory -Force -Path $toolTarget | Out-Null
+    $toolSource = Join-Path $RepoRoot "tools\$tool"
+    if (Test-Path $toolSource) {
+        Get-ChildItem $toolSource -File |
+            Where-Object { $_.Extension -in '.py', '.cmd', '.md' } |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $toolTarget $_.Name) -Force }
+    }
 }
 
 # Keep the Worksnaps token out of source/config when requested: store it as a

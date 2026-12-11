@@ -1,0 +1,256 @@
+import tkinter as tk
+import tkinter.ttk as ttk
+from tkinter import filedialog, messagebox
+import subprocess
+import os
+import shutil
+import threading
+import re
+import glob
+import ctypes
+
+STARTUPINFO = subprocess.STARTUPINFO()
+STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+STARTUPINFO.wShowWindow = subprocess.SW_HIDE
+
+
+class DTStoAC3Converter:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("DTS to AC3 Converter")
+        self.root.geometry("550x500")
+
+        self.file_paths = []
+        self.ffmpeg_path = self.find_ffmpeg()
+        self.audio_format = tk.StringVar(value="eac3")
+        self.converting = False
+        self.cancel_flag = False
+
+        tk.Label(root, text="DTS to AC3 Audio Converter", font=("Arial", 16)).pack(
+            pady=10
+        )
+
+        btn_frame = tk.Frame(root)
+        btn_frame.pack(pady=5)
+        tk.Button(
+            btn_frame, text="Select Files", command=self.select_files, width=15
+        ).pack(side=tk.LEFT, padx=5)
+        tk.Button(btn_frame, text="Clear List", command=self.clear_list, width=15).pack(
+            side=tk.LEFT, padx=5
+        )
+
+        list_frame = tk.Frame(root)
+        list_frame.pack(pady=5, fill=tk.BOTH, expand=True, padx=10)
+        scrollbar = tk.Scrollbar(list_frame)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.file_listbox = tk.Listbox(
+            list_frame, yscrollcommand=scrollbar.set, height=8
+        )
+        self.file_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=self.file_listbox.yview)
+
+        format_frame = tk.Frame(root)
+        format_frame.pack(pady=10)
+        tk.Label(format_frame, text="Audio Format:").grid(row=0, column=0, padx=5)
+        tk.Radiobutton(
+            format_frame,
+            text="E-AC3 (Dolby Digital Plus)",
+            variable=self.audio_format,
+            value="eac3",
+        ).grid(row=0, column=1, sticky="w")
+        tk.Radiobutton(
+            format_frame,
+            text="AC3 (Dolby Digital)",
+            variable=self.audio_format,
+            value="ac3",
+        ).grid(row=1, column=1, sticky="w")
+
+        self.progress = ttk.Progressbar(root, mode="determinate", length=400)
+        self.progress.pack(pady=5)
+
+        self.status_label = tk.Label(root, text="Ready")
+        self.status_label.pack()
+
+        convert_frame = tk.Frame(root)
+        convert_frame.pack(pady=15)
+        self.convert_btn = tk.Button(
+            convert_frame, text="Convert", command=self.start_convert, width=14
+        )
+        self.convert_btn.pack(side=tk.LEFT, padx=5)
+        self.cancel_btn = tk.Button(
+            convert_frame,
+            text="Cancel",
+            command=self.cancel_convert,
+            width=14,
+            state=tk.DISABLED,
+        )
+        self.cancel_btn.pack(side=tk.LEFT, padx=5)
+
+        if not self.ffmpeg_path:
+            messagebox.showwarning(
+                "Warning", "ffmpeg not found! Please install it first."
+            )
+
+    def find_ffmpeg(self):
+        path = shutil.which("ffmpeg")
+        if path:
+            return path
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        winget_matches = glob.glob(
+            os.path.join(
+                localappdata,
+                "Microsoft",
+                "WinGet",
+                "Packages",
+                "Gyan.FFmpeg*",
+                "**",
+                "ffmpeg.exe",
+            ),
+            recursive=True,
+        )
+        common_paths = winget_matches + [
+            r"C:\Program Files\FFmpeg\bin\ffmpeg.exe",
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+        ]
+        for p in common_paths:
+            if os.path.exists(p):
+                return p
+        return None
+
+    def select_files(self):
+        files = filedialog.askopenfilenames(
+            filetypes=[
+                ("Video files", "*.mkv *.avi *.mp4 *.mov *.wmv"),
+                ("All files", "*.*"),
+            ]
+        )
+        for f in files:
+            if f not in self.file_paths:
+                self.file_paths.append(f)
+                self.file_listbox.insert(tk.END, os.path.basename(f))
+
+    def clear_list(self):
+        self.file_paths.clear()
+        self.file_listbox.delete(0, tk.END)
+
+    def cancel_convert(self):
+        self.cancel_flag = True
+        self.status_label.config(text="Cancelling...")
+
+    def start_convert(self):
+        if self.converting:
+            return
+        if not self.file_paths:
+            messagebox.showerror("Error", "Please select files first!")
+            return
+        if not self.ffmpeg_path:
+            messagebox.showerror("Error", "ffmpeg not found!")
+            return
+
+        self.converting = True
+        self.cancel_flag = False
+        self.convert_btn.config(state=tk.DISABLED)
+        self.cancel_btn.config(state=tk.NORMAL)
+        threading.Thread(target=self.convert, daemon=True).start()
+
+    def convert(self):
+        fmt = self.audio_format.get()
+        total = len(self.file_paths)
+        success_count = 0
+        error_count = 0
+
+        for i, file_path in enumerate(self.file_paths):
+            if self.cancel_flag:
+                break
+
+            directory = os.path.dirname(file_path)
+            filename = os.path.basename(file_path)
+            name, ext = os.path.splitext(filename)
+            output_path = os.path.join(directory, f"{fmt}_{name}{ext}")
+
+            self.root.after(
+                0,
+                lambda idx=i, fn=filename: self.status_label.config(
+                    text=f"Converting ({idx + 1}/{total}): {fn}"
+                ),
+            )
+
+            try:
+                process = subprocess.Popen(
+                    [
+                        self.ffmpeg_path,
+                        "-i",
+                        file_path,
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        fmt,
+                        "-b:a",
+                        "640k",
+                        output_path,
+                        "-y",
+                    ],
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    startupinfo=STARTUPINFO,
+                )
+
+                duration = None
+                for line in process.stderr:
+                    if self.cancel_flag:
+                        process.terminate()
+                        break
+                    if not duration:
+                        match = re.search(r"Duration: (\d+):(\d+):(\d+)\.(\d+)", line)
+                        if match:
+                            h, m, s, ms = map(int, match.groups())
+                            duration = h * 3600 + m * 60 + s + ms / 100
+                    match = re.search(r"time=(\d+):(\d+):(\d+)\.(\d+)", line)
+                    if match and duration:
+                        h, m, s, ms = map(int, match.groups())
+                        current = h * 3600 + m * 60 + s + ms / 100
+                        file_progress = int((current / duration) * 100)
+                        overall = int(((i * 100) + file_progress) / total)
+                        self.root.after(
+                            0, lambda p=overall: self.progress.config(value=p)
+                        )
+
+                process.wait()
+                if process.returncode == 0:
+                    success_count += 1
+                else:
+                    error_count += 1
+            except Exception:
+                error_count += 1
+
+        self.root.after(0, lambda: self.progress.config(value=100))
+        self.root.after(
+            0,
+            lambda: self.status_label.config(
+                text="Cancelled" if self.cancel_flag else "Done!"
+            ),
+        )
+        self.root.after(
+            0,
+            lambda: messagebox.showinfo(
+                "Complete",
+                f"Finished!\nSuccess: {success_count}\nErrors: {error_count}",
+            ),
+        )
+        self.converting = False
+        self.root.after(0, lambda: self.convert_btn.config(state=tk.NORMAL))
+        self.root.after(0, lambda: self.cancel_btn.config(state=tk.DISABLED))
+
+
+if __name__ == "__main__":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    root = tk.Tk()
+    app = DTStoAC3Converter(root)
+    root.mainloop()

@@ -81,9 +81,15 @@ impl Default for ActionConfig {
     }
 }
 
+fn missing_config_version() -> u32 {
+    0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
+    #[serde(default = "missing_config_version")]
+    pub config_version: u32,
     pub widget: WidgetConfig,
     pub integrations: Vec<IntegrationConfig>,
     pub actions: Vec<ActionConfig>,
@@ -92,6 +98,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
+            config_version: 2,
             widget: WidgetConfig::default(),
             integrations: vec![
                 IntegrationConfig {
@@ -143,15 +150,43 @@ impl Default for TrayConfig {
                     path: r"C:\Tools\VideoToolkit\VideoToolkit.exe".into(),
                     ..ActionConfig::default()
                 },
+                ActionConfig {
+                    id: "dts-to-ac3".into(),
+                    label: "Open DTS to AC3".into(),
+                    path: "pythonw.exe".into(),
+                    args: r#""{exe_dir}\tools\dts_to_ac3\dts_to_ac3_gui.py""#.into(),
+                    ..ActionConfig::default()
+                },
             ],
         }
     }
 }
 
+fn migrate_config(cfg: &mut TrayConfig) -> bool {
+    let mut changed = false;
+    if cfg.config_version < 2 {
+        if !cfg.actions.iter().any(|action| action.id == "dts-to-ac3") {
+            if let Some(action) = TrayConfig::default()
+                .actions
+                .into_iter()
+                .find(|action| action.id == "dts-to-ac3")
+            {
+                cfg.actions.push(action);
+            }
+        }
+        cfg.config_version = 2;
+        changed = true;
+    }
+    changed
+}
+
 pub fn load_or_default(path: &str) -> TrayConfig {
     if let Ok(txt) = std::fs::read_to_string(path) {
         let txt = txt.trim_start_matches('\u{feff}');
-        if let Ok(cfg) = serde_json::from_str::<TrayConfig>(txt) {
+        if let Ok(mut cfg) = serde_json::from_str::<TrayConfig>(txt) {
+            if migrate_config(&mut cfg) {
+                let _ = save(path, &cfg);
+            }
             return cfg;
         }
         let backup = format!("{path}.bad");
@@ -183,6 +218,20 @@ mod tests {
         std::fs::write(&base, "\u{feff}{\"widget\":{\"width\":555}}").unwrap();
         let parsed = load_or_default(base.to_str().unwrap());
         assert_eq!(parsed.widget.width, 555);
+        assert_eq!(parsed.config_version, 2);
+        assert!(parsed
+            .actions
+            .iter()
+            .any(|action| action.id == "dts-to-ac3"));
+
+        let mut edited = parsed.clone();
+        edited.actions.retain(|action| action.id != "dts-to-ac3");
+        save(base.to_str().unwrap(), &edited).unwrap();
+        let reparsed = load_or_default(base.to_str().unwrap());
+        assert!(!reparsed
+            .actions
+            .iter()
+            .any(|action| action.id == "dts-to-ac3"));
         let _ = std::fs::remove_file(&base);
 
         let bad = std::env::temp_dir().join(format!(
