@@ -15,7 +15,7 @@ STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 STARTUPINFO.wShowWindow = subprocess.SW_HIDE
 FFMPEG_MISSING = (
     "ffmpeg not found, or the available ffmpeg is user-writable while this "
-    "converter is elevated. Install ffmpeg machine-wide or run the converter non-elevated."
+    "converter is elevated. Install ffmpeg under Program Files or run the converter non-elevated."
 )
 
 
@@ -121,7 +121,35 @@ foreach ($ace in (Get-Acl -LiteralPath $path).Access) {{
 
 
 def ffmpeg_allowed_when_elevated(path):
-    return not is_elevated() or not standard_user_can_write(path)
+    if not is_elevated():
+        return True
+
+    full_path = os.path.abspath(path)
+    roots = [
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        root = os.path.abspath(root)
+        root_prefix = root.lower() + os.sep
+        if not full_path.lower().startswith(root_prefix):
+            continue
+
+        current = full_path
+        while True:
+            if standard_user_can_write(current):
+                return False
+            if current.lower() == root.lower():
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return True
+            if parent.lower() != root.lower() and not parent.lower().startswith(root_prefix):
+                return True
+            current = parent
+    return False
 
 
 class DTStoAC3Converter:
