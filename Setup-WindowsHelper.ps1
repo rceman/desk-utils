@@ -5,13 +5,27 @@
 #   powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -Elevated
 
 param(
-    [string]$InstallDir = 'C:\Tools\diskhound',
+    [string]$InstallDir = '',
     [switch]$NoBuild,
     [switch]$Elevated,
-    [switch]$PersistWorksnapsKey
+    [switch]$PersistWorksnapsKey,
+    [switch]$AllowUserWritableElevated
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = if ($Elevated) { Join-Path $env:ProgramFiles 'DeskUtils' } else { 'C:\Tools\diskhound' }
+}
+if ($Elevated -and -not $AllowUserWritableElevated) {
+    $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $isProtected = $false
+    foreach ($root in $programFiles) {
+        if ($InstallDir.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { $isProtected = $true }
+    }
+    if (-not $isProtected) {
+        throw "Elevated setup refuses a user-writable InstallDir '$InstallDir'. Use the Program Files default or pass -AllowUserWritableElevated explicitly."
+    }
+}
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
 $BuiltTraySource = Join-Path $TargetDir 'release\sysmon_tray.exe'
