@@ -366,8 +366,31 @@ fn exe_dir() -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
+fn app_data_dir() -> String {
+    let base = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| format!("{}\\AppData\\Local", std::env::var("USERPROFILE").unwrap_or_default()));
+    format!("{base}\\DeskUtils")
+}
+
 fn config_path() -> String {
-    format!("{}\\sysmon_tray.json", exe_dir())
+    format!("{}\\sysmon_tray.json", app_data_dir())
+}
+
+fn migrate_legacy_config() {
+    let target = config_path();
+    let legacy_json = format!("{}\\sysmon_tray.json", exe_dir());
+    if legacy_json == target || !std::path::Path::new(&legacy_json).exists() || std::path::Path::new(&target).exists() {
+        return;
+    }
+    if let Some(parent) = std::path::Path::new(&target).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::copy(&legacy_json, &target);
+    let legacy_ini = format!("{}\\sysmon_tray.ini", exe_dir());
+    let target_ini = ini_path();
+    if std::path::Path::new(&legacy_ini).exists() && !std::path::Path::new(&target_ini).exists() {
+        let _ = std::fs::copy(&legacy_ini, &target_ini);
+    }
 }
 
 fn config_snapshot() -> TrayConfig {
@@ -1537,11 +1560,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
 // ---- settings window ----
 
 fn ini_path() -> String {
-    format!("{}\\sysmon_tray.ini", exe_dir())
+    format!("{}\\sysmon_tray.ini", app_data_dir())
 }
 
 fn load_settings() {
     use std::sync::atomic::Ordering::Relaxed;
+    migrate_legacy_config();
     if let Ok(s) = std::fs::read_to_string(ini_path()) {
         for line in s.lines() {
             let mut kv = line.splitn(2, '=');
@@ -1584,6 +1608,9 @@ fn save_settings() {
         W_BARH.load(Relaxed),
     );
     let s = format!("w={width}\nx={xoff}\nf={fontpc}\nb={barh}\n");
+    if let Some(parent) = std::path::Path::new(&ini_path()).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::write(ini_path(), s);
     let mut cfg = config_snapshot();
     cfg.widget.width = width;

@@ -43,12 +43,15 @@ powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -Elevated
 ```
 
 Elevated mode registers a highest-privilege `DeskUtils Tray` logon task instead
-of the Startup shortcut.
+of the Startup shortcut. For security it installs to `%ProgramFiles%\DeskUtils`
+by default; custom user-writable elevated install dirs are refused unless
+`-AllowUserWritableElevated` is passed explicitly.
 
 ## Tray configuration
 
-`sysmon_tray.exe` creates `sysmon_tray.json` next to itself on first run.
-Right-click the taskbar widget (or the tray icon) → **Open config** to edit it,
+`sysmon_tray.exe` creates `%LOCALAPPDATA%\DeskUtils\sysmon_tray.json` on first
+run and migrates an older exe-adjacent config once. Right-click the taskbar
+widget (or the tray icon) → **Open config** to edit it,
 then right-click again → **Refresh**. Windows can hide the small tray icon in
 the overflow chevron, so the taskbar widget is the primary always-visible UI;
 right-clicking it opens the same menu even when the icon is hidden.
