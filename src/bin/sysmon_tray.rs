@@ -110,6 +110,7 @@ const NIF_GUID: u32 = 0x20;
 // Stable notification-area identity: Windows can remember the user's pin/overflow choice.
 const TRAY_GUID: [u8; 16] = [0x18, 0x5A, 0x2F, 0x7D, 0x64, 0x3D, 0x54, 0x4D, 0x9F, 0x39, 0x8F, 0x2C, 0xB2, 0xA1, 0xE5, 0x01];
 const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MF_STRING: u32 = 0;
 const MF_CHECKED: u32 = 8;
 const MF_SEPARATOR: u32 = 0x800;
@@ -145,6 +146,24 @@ static W_WIDTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 static W_XOFF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static W_FONTPC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(60);
 static W_BARH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
+
+const MIN_WIDGET_WIDTH: i32 = 250;
+const MAX_WIDGET_WIDTH: i32 = 1200;
+const MIN_WIDGET_BAR_HEIGHT: i32 = 1;
+const MAX_WIDGET_BAR_HEIGHT: i32 = 8;
+
+fn max_widget_width() -> i32 {
+    let screen_width = unsafe { GetSystemMetrics(0) };
+    screen_width.saturating_sub(160).clamp(MIN_WIDGET_WIDTH, MAX_WIDGET_WIDTH)
+}
+
+fn clamp_widget_width(width: i32) -> i32 {
+    width.clamp(MIN_WIDGET_WIDTH, max_widget_width())
+}
+
+fn clamp_widget_bar_height(height: i32) -> i32 {
+    height.clamp(MIN_WIDGET_BAR_HEIGHT, MAX_WIDGET_BAR_HEIGHT)
+}
 // live metrics
 static CPU_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static RAM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -269,6 +288,7 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(c: isize) -> i32;
     fn SetProcessDPIAware() -> i32;
     fn GetWindowTextW(h: HWND, b: *mut u16, n: i32) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn SetWindowTextW(h: HWND, t: *const u16) -> i32;
     fn GetDlgItem(h: HWND, id: i32) -> HWND;
     fn SendMessageW(h: HWND, m: u32, w: usize, l: isize) -> isize;
@@ -415,10 +435,10 @@ fn reload_config() -> TrayConfig {
 
 fn apply_widget_config(cfg: &TrayConfig) {
     use std::sync::atomic::Ordering::Relaxed;
-    W_WIDTH.store(cfg.widget.width, Relaxed);
+    W_WIDTH.store(clamp_widget_width(cfg.widget.width), Relaxed);
     W_XOFF.store(cfg.widget.x_offset, Relaxed);
     W_FONTPC.store(cfg.widget.font_percent, Relaxed);
-    W_BARH.store(cfg.widget.bar_height, Relaxed);
+    W_BARH.store(clamp_widget_bar_height(cfg.widget.bar_height), Relaxed);
 }
 
 /// live bar-chart icon: 4 bars (CPU/RAM/GPU/C:) drawn pixel-wise
@@ -1529,6 +1549,28 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                 DrawTextW(dc, wide(lbl).as_ptr(), -1, &mut rt, 0x25);
                 SetTextColor(dc, *col);
                 DrawTextW(dc, wide(val).as_ptr(), -1, &mut rb, 0x25);
+                let meter = match i {
+                    0 => cpu as i32,
+                    1 => ram as i32,
+                    2 => gpu,
+                    3 => pct as i32,
+                    4 => wp,
+                    _ => -1,
+                };
+                if meter >= 0 {
+                    let bh = clamp_widget_bar_height(W_BARH.load(Relaxed)).min((h / 3).max(1));
+                    let track = Rect { left: x0, top: h - bh, right: x1, bottom: h };
+                    let tb = CreateSolidBrush(0x0040_4040);
+                    FillRect(dc, &track, tb);
+                    DeleteObject(tb);
+                    let fill_w = ((x1 - x0).max(0) * meter.clamp(0, 100) / 100).max(1);
+                    let danger = if i <= 2 { meter >= 80 } else { meter < 20 };
+                    let fill_col = if danger { warn } else { white };
+                    let fill = Rect { left: x0, top: h - bh, right: x0 + fill_w, bottom: h };
+                    let fb = CreateSolidBrush(fill_col);
+                    FillRect(dc, &fill, fb);
+                    DeleteObject(fb);
+                }
                 x += cw;
                 if i == 4 || i == 6 {
                     separators.push(x + sep / 2);
@@ -1572,10 +1614,10 @@ fn load_settings() {
             let (k, v) = (kv.next().unwrap_or(""), kv.next().unwrap_or(""));
             let Ok(n) = v.trim().parse::<i32>() else { continue };
             match k.trim() {
-                "w" => W_WIDTH.store(n, Relaxed),
+                "w" => W_WIDTH.store(clamp_widget_width(n), Relaxed),
                 "x" => W_XOFF.store(n, Relaxed),
                 "f" => W_FONTPC.store(n, Relaxed),
-                "b" => W_BARH.store(n, Relaxed),
+                "b" => W_BARH.store(clamp_widget_bar_height(n), Relaxed),
                 _ => {}
             }
         }
@@ -1641,10 +1683,24 @@ unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                     let end = buf.iter().position(|&c| c == 0).unwrap_or(32);
                     let s = String::from_utf16_lossy(&buf[..end]);
                     if let Ok(n) = s.trim().parse::<i32>() {
+                        let n = match id {
+                            200 => clamp_widget_width(n),
+                            203 => clamp_widget_bar_height(n),
+                            _ => n,
+                        };
                         cell.store(n, Relaxed);
                     }
                 }
                 save_settings();
+                for (id, cell) in [
+                    (200i32, &W_WIDTH),
+                    (201, &W_XOFF),
+                    (202, &W_FONTPC),
+                    (203, &W_BARH),
+                ] {
+                    let value = cell.load(Relaxed).to_string();
+                    SetWindowTextW(GetDlgItem(hwnd, id), wide(&value).as_ptr());
+                }
                 park_widget();
                 0
             }
@@ -1975,7 +2031,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     AppendMenuW(m, wf, ID_WIDGET, wide("Taskbar widget").as_ptr());
     AppendMenuW(m, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
+    let menu_y = widget_rect()
+        .map(|(_, top, _, _)| p.y.min(top - 2))
+        .unwrap_or(p.y);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, menu_y, 0, hwnd, std::ptr::null());
     DestroyMenu(m);
 }
 
