@@ -16,6 +16,60 @@ Never edit source on the Windows side.
 PawnIO `open` returns `0x80070005` without admin). The script also detects a
 non-elevated failure and retries elevated once automatically.
 
+## Normal Windows setup / autostart
+
+From a Windows checkout of this repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1
+```
+
+This builds `sysmon_tray.exe`, also builds `diskhound.exe` when the local Rust
+linker has the required Windows import libraries, installs under
+`C:\Tools\diskhound` by default, copies ScrollShot runtime files, creates a
+per-user Startup shortcut, adds a Start Menu recovery shortcut, and launches the
+tray. For elevated CPU-temperature mode, run PowerShell as Administrator and use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -Elevated
+```
+
+Elevated mode registers a highest-privilege `DeskUtils Tray` logon task instead
+of the Startup shortcut.
+
+## Tray configuration
+
+`sysmon_tray.exe` creates `sysmon_tray.json` next to itself on first run.
+Right-click the taskbar widget (or the tray icon) → **Open config** to edit it,
+then right-click again → **Refresh**. Windows can hide the small tray icon in
+the overflow chevron, so the taskbar widget is the primary always-visible UI;
+right-clicking it opens the same menu even when the icon is hidden.
+
+- `actions`: custom shell actions shown at the top of the tray menu. Use
+  `{exe_dir}`, `{home}`, or `%ENVVAR%` placeholders in paths. This is where
+  VideoToolkit, ScrollShot, diskhound, or any future Windows helper action is
+  added/removed/reordered.
+- `integrations`: account/status cells appended after the hardware cells.
+  Supported `type` values: `devin`, `codex`, `worksnaps`. Duplicate an entry
+  with a new `id`, `label`, cache path, or credentials path when adding another
+  account.
+- `widget`: width/x-offset/font sizing; **Widget settings** writes back into
+  the same JSON file.
+
+Worksnaps reads `WORKSNAPS_API_KEY` from the process/user environment first, or
+`api_key` in the `worksnaps` integration entry. To persist the token as a
+per-user environment variable during setup:
+
+```powershell
+$env:WORKSNAPS_API_KEY = '<token>'
+.\Setup-WindowsHelper.ps1 -PersistWorksnapsKey
+```
+
+The widget cell is `WRK today/week` in hours. Colors: red when today is under
+4h, yellow when today is over 8h or the week exceeds `weekly_target_hours`
+(default 40h). Project/user IDs are auto-discovered when left at `0`; they can
+be pinned in JSON if the API token can access multiple projects/users.
+
 ## Paths
 
 - **Source (authoritative):** `~/git/diskhound`

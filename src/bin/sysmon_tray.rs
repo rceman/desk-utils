@@ -7,6 +7,10 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
+#[path = "../sysmon_config.rs"]
+mod sysmon_config;
+use sysmon_config::{expand_path, IntegrationConfig, TrayConfig};
+
 type HWND = *mut c_void;
 type HICON = *mut c_void;
 type HMENU = *mut c_void;
@@ -102,9 +106,13 @@ const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
 const NIF_MESSAGE: u32 = 1;
 const NIF_SHOWTIP: u32 = 0x80;
+const NIF_GUID: u32 = 0x20;
+// Stable notification-area identity: Windows can remember the user's pin/overflow choice.
+const TRAY_GUID: [u8; 16] = [0x18, 0x5A, 0x2F, 0x7D, 0x64, 0x3D, 0x54, 0x4D, 0x9F, 0x39, 0x8F, 0x2C, 0xB2, 0xA1, 0xE5, 0x01];
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const MF_STRING: u32 = 0;
 const MF_CHECKED: u32 = 8;
+const MF_SEPARATOR: u32 = 0x800;
 const ID_SCROLL: usize = 5;
 const ID_OPEN: usize = 1;
 const ID_OPEN_ADMIN: usize = 4;
@@ -112,6 +120,9 @@ const ID_REFRESH: usize = 2;
 const ID_EXIT: usize = 3;
 const ID_RESTART_ADMIN: usize = 6;
 const ID_WIDGET: usize = 7;
+const ID_OPEN_CONFIG: usize = 8;
+const ID_SETTINGS: usize = 9;
+const ID_ACTION_BASE: usize = 1000;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_EX_TOPMOST: u32 = 0x8;
@@ -124,6 +135,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 
 static WIDGET_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static WIDGET_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAST_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static CFG_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -157,6 +169,25 @@ static CDX_PCT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 static PDH_Q: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PDH_C: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PREV_TIMES: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+
+const COLOR_WHITE: u32 = 0x00FF_FFFF;
+const COLOR_DIM: u32 = 0x00C0_C0C0;
+const COLOR_WARN: u32 = 0x0000_8CFF;
+const COLOR_YELLOW: u32 = 0x0000_D8D8;
+const COLOR_RED: u32 = 0x0000_30D8;
+
+#[derive(Clone)]
+struct IntegrationStatus {
+    id: String,
+    label: String,
+    display: String,
+    popup: String,
+    color: u32,
+}
+
+static INTEGRATION_STATUSES: std::sync::Mutex<Vec<IntegrationStatus>> = std::sync::Mutex::new(Vec::new());
+static CONFIG_CACHE: std::sync::Mutex<Option<TrayConfig>> = std::sync::Mutex::new(None);
+static INTEGRATION_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[repr(C)]
 struct MemoryStatus {
@@ -265,13 +296,14 @@ unsafe extern "system" {
     fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
     fn FileTimeToLocalFileTime(ft: *const FileTime, lft: *mut FileTime) -> i32;
 }
-#[link(name = "pdh")]
-unsafe extern "system" {
-    fn PdhOpenQueryW(d: *const u16, ud: usize, q: *mut *mut c_void) -> u32;
-    fn PdhAddEnglishCounterW(q: *mut c_void, path: *const u16, ud: usize, c: *mut *mut c_void) -> u32;
-    fn PdhCollectQueryData(q: *mut c_void) -> u32;
-    fn PdhGetFormattedCounterArrayW(c: *mut c_void, fmt: u32, sz: *mut u32, cnt: *mut u32, buf: *mut u8) -> u32;
-}
+// pdh.dll is loaded dynamically: this keeps the tray portable and avoids a
+// build-time dependency on the MinGW PDH import library.
+type PdhOpenQueryWFn = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> u32;
+type PdhAddEnglishCounterWFn = unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> u32;
+type PdhCollectQueryDataFn = unsafe extern "system" fn(*mut c_void) -> u32;
+type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut u32, *mut u8) -> u32;
+static PDH_COLLECT_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PDH_ARRAY_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(d: HDC) -> HDC;
@@ -332,6 +364,38 @@ fn exe_dir() -> String {
         .parent()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".to_string())
+}
+
+fn config_path() -> String {
+    format!("{}\\sysmon_tray.json", exe_dir())
+}
+
+fn config_snapshot() -> TrayConfig {
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        if cache.is_none() {
+            *cache = Some(sysmon_config::load_or_default(&config_path()));
+        }
+        if let Some(cfg) = cache.as_ref() {
+            return cfg.clone();
+        }
+    }
+    TrayConfig::default()
+}
+
+fn reload_config() -> TrayConfig {
+    let cfg = sysmon_config::load_or_default(&config_path());
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        *cache = Some(cfg.clone());
+    }
+    cfg
+}
+
+fn apply_widget_config(cfg: &TrayConfig) {
+    use std::sync::atomic::Ordering::Relaxed;
+    W_WIDTH.store(cfg.widget.width, Relaxed);
+    W_XOFF.store(cfg.widget.x_offset, Relaxed);
+    W_FONTPC.store(cfg.widget.font_percent, Relaxed);
+    W_BARH.store(cfg.widget.bar_height, Relaxed);
 }
 
 /// live bar-chart icon: 4 bars (CPU/RAM/GPU/C:) drawn pixel-wise
@@ -482,12 +546,26 @@ fn ft_u64(f: &FileTime) -> u64 {
 fn init_pdh() {
     use std::sync::atomic::Ordering::Relaxed;
     unsafe {
+        let m = LoadLibraryW(wide("pdh.dll").as_ptr());
+        if m.is_null() {
+            return;
+        }
+        let open_ptr = GetProcAddress(m, b"PdhOpenQueryW\0".as_ptr());
+        let add_ptr = GetProcAddress(m, b"PdhAddEnglishCounterW\0".as_ptr());
+        let collect_ptr = GetProcAddress(m, b"PdhCollectQueryData\0".as_ptr());
+        let array_ptr = GetProcAddress(m, b"PdhGetFormattedCounterArrayW\0".as_ptr());
+        if open_ptr.is_null() || add_ptr.is_null() || collect_ptr.is_null() || array_ptr.is_null() {
+            return;
+        }
+        let open: PdhOpenQueryWFn = std::mem::transmute(open_ptr);
+        let add: PdhAddEnglishCounterWFn = std::mem::transmute(add_ptr);
+        let collect: PdhCollectQueryDataFn = std::mem::transmute(collect_ptr);
         let mut q: *mut c_void = null_mut();
-        if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+        if open(std::ptr::null(), 0, &mut q) != 0 {
             return;
         }
         let mut c: *mut c_void = null_mut();
-        if PdhAddEnglishCounterW(
+        if add(
             q,
             wide("\\GPU Engine(*)\\Utilization Percentage").as_ptr(),
             0,
@@ -496,7 +574,9 @@ fn init_pdh() {
         {
             return;
         }
-        PdhCollectQueryData(q);
+        collect(q);
+        PDH_COLLECT_FN.store(collect_ptr as usize, Relaxed);
+        PDH_ARRAY_FN.store(array_ptr as usize, Relaxed);
         PDH_Q.store(q as usize, Relaxed);
         PDH_C.store(c as usize, Relaxed);
     }
@@ -699,13 +779,7 @@ fn read_dvn() -> Option<i32> {
     v.parse::<i32>().ok()
 }
 
-fn dvn_credentials() -> Option<(String, String)> {
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let txt = [
-        format!("{home}\\.devin\\credentials.toml"),
-        format!("{home}\\.local\\share\\devin\\credentials.toml"),
-        r"\\wsl.localhost\Ubuntu\home\therceman\.local\share\devin\credentials.toml".to_string(),
-    ].iter().find_map(|p| std::fs::read_to_string(p).ok())?;
+fn parse_dvn_credentials(txt: &str) -> Option<(String, String)> {
     let get = |k: &str| -> Option<String> {
         for l in txt.lines() {
             let l = l.trim();
@@ -718,9 +792,31 @@ fn dvn_credentials() -> Option<(String, String)> {
     Some((get("api_server_url")?, get("windsurf_api_key")?))
 }
 
-fn fetch_dvn() {
+fn dvn_credentials(custom_path: &str) -> Option<(String, String)> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    if !custom_path.is_empty() {
+        return std::fs::read_to_string(expand_path(custom_path, &exe_dir()))
+            .ok()
+            .and_then(|txt| parse_dvn_credentials(&txt));
+    }
+    let txt = [
+        format!("{home}\\.devin\\credentials.toml"),
+        format!("{home}\\.local\\share\\devin\\credentials.toml"),
+        r"\\wsl.localhost\Ubuntu\home\therceman\.local\share\devin\credentials.toml".to_string(),
+    ].iter().find_map(|p| std::fs::read_to_string(p).ok())?;
+    parse_dvn_credentials(&txt)
+}
+
+#[derive(Clone, Copy)]
+struct DvnData {
+    pct: i32,
+    reset: i64,
+    balance_micros: i64,
+}
+
+fn fetch_dvn(cfg: &IntegrationConfig) -> Option<DvnData> {
     use std::os::windows::process::CommandExt;
-    let Some((url, key)) = dvn_credentials() else { return };
+    let (url, key) = dvn_credentials(&cfg.credentials_path)?;
     let body = format!("{{\"metadata\":{{\"apiKey\":\"{key}\",\"ideName\":\"devin-cli\",\"ideVersion\":\"3000.11.234\",\"extensionName\":\"devin-cli\",\"extensionVersion\":\"3000.11.234\"}}}}");
     let ep = format!("{}/exa.seat_management_pb.SeatManagementService/GetUserStatus", url.trim_end_matches('/'));
     let out = std::process::Command::new("curl.exe")
@@ -728,22 +824,23 @@ fn fetch_dvn() {
                "-H", "Content-Type: application/json", "-H", "Connect-Protocol-Version: 1",
                "-d", &body])
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output();
-    let Ok(out) = out else { return };
-    use std::sync::atomic::Ordering::Relaxed;;
-    if !out.status.success() { return }
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
     let txt = String::from_utf8_lossy(&out.stdout);
-    if !txt.contains("userStatus") { return }
+    if !txt.contains("userStatus") { return None; }
     let num = |key: &str| -> Option<i64> {
         let i = txt.find(key)? + key.len();
         let v: String = txt[i..].trim_start().trim_start_matches('"')
             .chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
         v.parse::<i64>().ok()
     };
-    // proto3 omits zero scalars -> missing = 0% left
-    DVN_PCT.store(num("\"weeklyQuotaRemainingPercent\":").unwrap_or(0) as i32, Relaxed);
-    if let Some(r) = num("\"weeklyQuotaResetAtUnix\":") { DVN_RESET.store(r, Relaxed); }
-    if let Some(b) = num("\"overageBalanceMicros\":") { DVN_BAL.store(b, Relaxed); }
+    Some(DvnData {
+        // proto3 omits zero scalars -> missing = 0% left
+        pct: num("\"weeklyQuotaRemainingPercent\":").unwrap_or(0) as i32,
+        reset: num("\"weeklyQuotaResetAtUnix\":").unwrap_or(0),
+        balance_micros: num("\"overageBalanceMicros\":").unwrap_or(0),
+    })
 }
 
 fn read_cdx() -> Option<i32> {
@@ -791,6 +888,452 @@ fn read_cdx() -> Option<i32> {
     best.map(|(_, p)| p)
 }
 
+fn json_number(v: &serde_json::Value, key: &str) -> Option<f64> {
+    let x = v.get(key)?;
+    x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok())
+}
+
+fn json_i64(v: &serde_json::Value, key: &str) -> Option<i64> {
+    json_number(v, key).map(|x| x as i64)
+}
+
+fn json_string(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)?.as_str().map(str::to_string)
+}
+
+fn read_json_path(path: &str) -> Option<serde_json::Value> {
+    let txt = std::fs::read_to_string(expand_path(path, &exe_dir())).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+fn codex_status(cfg: &IntegrationConfig) -> IntegrationStatus {
+    let mut primary_used: Option<i32> = None;
+    let mut secondary_used: Option<i32> = None;
+    let mut primary_reset = 0i64;
+    let mut secondary_reset = 0i64;
+    let mut acct = cfg.label.clone();
+
+    let cache_path = expand_path(&cfg.cache_path, &exe_dir());
+    let fresh = std::fs::metadata(&cache_path).ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|m| m.elapsed().ok())
+        .map_or(false, |e| e.as_secs() < 2400);
+    if fresh {
+        if let Some(v) = read_json_path(&cfg.cache_path) {
+            primary_used = json_number(&v, "primary_used").map(|x| x.round() as i32);
+            secondary_used = json_number(&v, "secondary_used").map(|x| x.round() as i32);
+            primary_reset = json_i64(&v, "primary_reset").unwrap_or(0);
+            secondary_reset = json_i64(&v, "secondary_reset").unwrap_or(0);
+            acct = json_string(&v, "acct").unwrap_or_else(|| cfg.label.clone());
+        }
+    }
+    if primary_used.is_none() {
+        let sessions = if cfg.sessions_path.is_empty() {
+            r"%USERPROFILE%\.codex\sessions".to_string()
+        } else {
+            cfg.sessions_path.clone()
+        };
+        let dir = std::path::PathBuf::from(expand_path(&sessions, &exe_dir()));
+        if let Some(f) = newest_jsonl(&dir) {
+            primary_used = parse_cdx(&f);
+        }
+    }
+
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(p) = primary_used { CDX_PCT.store(p, Relaxed); }
+    if let Some(s) = secondary_used { CDX_SEC.store(s, Relaxed); }
+    if primary_reset > 0 { CDX_RESET.store(primary_reset, Relaxed); }
+
+    let display = primary_used.map(|p| format!("{}%", (100 - p).max(0))).unwrap_or_else(|| "—".into());
+    let color = if primary_used.unwrap_or(0) >= 80 { COLOR_WARN } else { COLOR_WHITE };
+    let popup = format!(
+        "Codex [{}]: {}{}",
+        acct,
+        primary_used.map(|p| {
+            if primary_reset > 0 {
+                format!("{}% 5h ({})", 100 - p, local_hhmm(primary_reset))
+            } else {
+                format!("{}% 5h", 100 - p)
+            }
+        }).unwrap_or_else(|| "— 5h".into()),
+        secondary_used.map(|s| format!(
+            " {}% weekly{}",
+            100 - s,
+            if secondary_reset > 0 { format!(" ({})", local_dmhm(secondary_reset)) } else { String::new() }
+        )).unwrap_or_default()
+    );
+    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+}
+
+fn read_devin_cache(path: &str) -> Option<(i32, i64, i64)> {
+    let v = read_json_path(path)?;
+    let pct = json_i64(&v, "weekly_left")?;
+    let reset = json_i64(&v, "resets_at").unwrap_or(0);
+    let balance_micros = json_number(&v, "balance").map(|x| (x * 1_000_000.0) as i64).unwrap_or(0);
+    Some((pct as i32, reset, balance_micros))
+}
+
+fn devin_status(cfg: &IntegrationConfig, live: Option<DvnData>) -> IntegrationStatus {
+    let cache = if cfg.cache_path.is_empty() {
+        read_devin_cache(r"%USERPROFILE%\.devin_usage.json")
+    } else {
+        read_devin_cache(&cfg.cache_path)
+    };
+    let (pct, reset, balance_micros) = live
+        .map(|d| (d.pct, d.reset, d.balance_micros))
+        .or(cache)
+        .unwrap_or((-1, 0, 0));
+
+    use std::sync::atomic::Ordering::Relaxed;
+    if pct >= 0 { DVN_PCT.store(pct, Relaxed); }
+    if reset > 0 { DVN_RESET.store(reset, Relaxed); }
+    DVN_BAL.store(balance_micros, Relaxed);
+
+    let display = if pct >= 0 { format!("{}%", pct) } else { "—".into() };
+    let color = if pct >= 0 && pct < 20 { COLOR_WARN } else { COLOR_WHITE };
+    let popup = if pct >= 0 {
+        format!(
+            "Devin [{}]: {}% weekly{}{}",
+            cfg.label,
+            pct,
+            if reset > 0 { format!(" ({})", local_dmhm(reset)) } else { String::new() },
+            if balance_micros != 0 { format!(" ${:.2}", balance_micros as f64 / 1e6) } else { String::new() }
+        )
+    } else {
+        format!("Devin [{}]: — weekly", cfg.label)
+    };
+    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+type InternetOpenWFn = unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
+type InternetOpenUrlWFn = unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32, u32, usize) -> *mut c_void;
+type InternetReadFileFn = unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32;
+type InternetCloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type InternetSetOptionWFn = unsafe extern "system" fn(*mut c_void, u32, *const u32, u32) -> i32;
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn wininet_get(url: &str, token: &str) -> Result<String, String> {
+    unsafe {
+        let module = LoadLibraryW(wide("wininet.dll").as_ptr());
+        if module.is_null() {
+            return Err("wininet.dll unavailable".into());
+        }
+        let open_ptr = GetProcAddress(module, b"InternetOpenW\0".as_ptr());
+        let open_url_ptr = GetProcAddress(module, b"InternetOpenUrlW\0".as_ptr());
+        let read_ptr = GetProcAddress(module, b"InternetReadFile\0".as_ptr());
+        let close_ptr = GetProcAddress(module, b"InternetCloseHandle\0".as_ptr());
+        let set_option_ptr = GetProcAddress(module, b"InternetSetOptionW\0".as_ptr());
+        if open_ptr.is_null() || open_url_ptr.is_null() || read_ptr.is_null() || close_ptr.is_null() {
+            return Err("wininet exports unavailable".into());
+        }
+        let open: InternetOpenWFn = std::mem::transmute(open_ptr);
+        let open_url: InternetOpenUrlWFn = std::mem::transmute(open_url_ptr);
+        let read: InternetReadFileFn = std::mem::transmute(read_ptr);
+        let close: InternetCloseHandleFn = std::mem::transmute(close_ptr);
+        let set_option: Option<InternetSetOptionWFn> = if set_option_ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute(set_option_ptr))
+        };
+
+        let agent = wide("DeskUtils/0.1");
+        let session = open(agent.as_ptr(), 1, std::ptr::null(), std::ptr::null(), 0);
+        if session.is_null() {
+            return Err(format!("InternetOpen failed: {}", GetLastError()));
+        }
+        if let Some(set_option) = set_option {
+            let timeout = 10_000u32;
+            for option in [3u32, 5, 6] { // connect, send, receive timeout
+                set_option(session, option, &timeout, std::mem::size_of::<u32>() as u32);
+            }
+        }
+        let auth = base64_encode(format!("{token}:ignored").as_bytes());
+        let headers_text = format!("Authorization: Basic {auth}\r\nAccept: application/xml\r\n");
+        let headers = wide(&headers_text);
+        let url_w = wide(url);
+        let handle = open_url(
+            session,
+            url_w.as_ptr(),
+            headers.as_ptr(),
+            (headers.len() - 1) as u32,
+            0x8000_0000 | 0x0400_0000, // RELOAD | NO_CACHE_WRITE
+            0,
+        );
+        if handle.is_null() {
+            let err = GetLastError();
+            close(session);
+            return Err(format!("worksnaps http open failed: {err}"));
+        }
+        let mut bytes = Vec::new();
+        let mut failed = None;
+        loop {
+            let mut buf = [0u8; 16_384];
+            let mut read_bytes = 0u32;
+            if read(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read_bytes) == 0 {
+                failed = Some(format!("worksnaps http read failed: {}", GetLastError()));
+                break;
+            }
+            if read_bytes == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..read_bytes as usize]);
+            if bytes.len() > 4 * 1024 * 1024 {
+                failed = Some("worksnaps response too large".into());
+                break;
+            }
+        }
+        close(handle);
+        close(session);
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+fn xml_tag<'a>(txt: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = txt.find(&open)? + open.len();
+    let end = txt[start..].find(&close)? + start;
+    Some(&txt[start..end])
+}
+
+fn curl_get(url: &str, token: &str) -> Result<String, String> {
+    // WinINet keeps the API token out of child-process command lines.
+    let txt = wininet_get(url, token)?;
+    if let Some(err) = xml_tag(&txt, "error_string") {
+        return Err(err.to_string());
+    }
+    Ok(txt)
+}
+
+fn civil_days(year: i32, month: u16, day: u16) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let m = month as i64;
+    let d = day as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn local_day_parts(epoch: i64) -> Option<(i64, i64)> {
+    let st = local_st(epoch)?;
+    let days = civil_days(st.year as i32, st.month, st.day);
+    Some((days, st.dow as i64))
+}
+
+fn parse_worksnaps_minutes(xml: &str, now: i64) -> (i64, i64) {
+    let Some((today_days, today_dow)) = local_day_parts(now) else { return (0, 0) };
+    let week_start = today_days - ((today_dow + 6) % 7); // Monday = first day
+    let mut today_minutes = 0i64;
+    let mut week_minutes = 0i64;
+    let mut rest = xml;
+    while let Some(start) = rest.find("<time_entry>") {
+        let after = &rest[start + 12..];
+        let Some(end) = after.find("</time_entry>") else { break };
+        let item = &after[..end];
+        rest = &after[end + 13..];
+        let ts = xml_tag(item, "from_timestamp").and_then(|x| x.trim().parse::<i64>().ok()).unwrap_or(0);
+        let minutes = xml_tag(item, "duration_in_minutes").and_then(|x| x.trim().parse::<i64>().ok()).unwrap_or(0);
+        if minutes <= 0 || ts <= 0 { continue; }
+        if let Some((days, _)) = local_day_parts(ts) {
+            if days == today_days { today_minutes += minutes; }
+            if days >= week_start && days <= today_days { week_minutes += minutes; }
+        }
+    }
+    (today_minutes, week_minutes)
+}
+
+fn first_xml_id(xml: &str) -> Option<u32> {
+    xml_tag(xml, "id")?.trim().parse::<u32>().ok()
+}
+
+fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64), String> {
+    let token = if !cfg.api_key.is_empty() {
+        cfg.api_key.clone()
+    } else {
+        std::env::var("WORKSNAPS_API_KEY").map_err(|_| "missing WORKSNAPS_API_KEY".to_string())?
+    };
+    let base = "https://api.worksnaps.com/api";
+    let project_id = if cfg.project_id != 0 {
+        cfg.project_id
+    } else {
+        let xml = curl_get(&format!("{base}/projects.xml"), &token)?;
+        first_xml_id(&xml).ok_or_else(|| "no Worksnaps project found".to_string())?
+    };
+    let user_id = if cfg.user_id != 0 {
+        cfg.user_id
+    } else {
+        let xml = curl_get(&format!("{base}/users.xml"), &token)?;
+        first_xml_id(&xml).ok_or_else(|| "no Worksnaps user found".to_string())?
+    };
+    let now = unix_now();
+    let from = ((now - 9 * 86_400) / 600) * 600;
+    let to = ((now / 600) + 1) * 600;
+    let url = format!(
+        "{base}/projects/{project_id}/time_entries.xml?user_ids={user_id}&from_timestamp={from}&to_timestamp={to}"
+    );
+    let xml = curl_get(&url, &token)?;
+    Ok(parse_worksnaps_minutes(&xml, now))
+}
+
+fn hours_label(minutes: i64) -> String {
+    if minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{:.1}h", minutes as f64 / 60.0)
+    }
+}
+
+fn worksnaps_color(today_minutes: i64, week_minutes: i64, target_minutes: i64) -> u32 {
+    if today_minutes < 4 * 60 {
+        COLOR_RED
+    } else if week_minutes > target_minutes || today_minutes > 8 * 60 {
+        COLOR_YELLOW
+    } else {
+        COLOR_WHITE
+    }
+}
+
+fn worksnaps_status(
+    cfg: &IntegrationConfig,
+    data: Option<(i64, i64)>,
+    error: Option<&str>,
+) -> IntegrationStatus {
+    if let Some((today, week)) = data {
+        let target = (cfg.weekly_target_hours * 60.0).round() as i64;
+        let display = format!("{}/{}", hours_label(today), hours_label(week));
+        let color = worksnaps_color(today, week, target);
+        let popup = format!(
+            "Worksnaps: {} today / {} this week (target {}h)",
+            hours_label(today),
+            hours_label(week),
+            cfg.weekly_target_hours
+        );
+        IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+    } else {
+        IntegrationStatus {
+            id: cfg.id.clone(),
+            label: cfg.label.clone(),
+            display: "—".into(),
+            popup: format!("Worksnaps: {}", error.unwrap_or("no data yet")),
+            color: COLOR_DIM,
+        }
+    }
+}
+
+fn integration_worker() {
+    use std::sync::{Arc, Mutex};
+    let mut tick = 0u32;
+    let mut refresh_seen = 0u64;
+    let devin_live = Arc::new(Mutex::new(std::collections::HashMap::<String, DvnData>::new()));
+    let worksnaps_live = Arc::new(Mutex::new(std::collections::HashMap::<String, (i64, i64)>::new()));
+    let worksnaps_errors = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+    loop {
+        let cfg = config_snapshot();
+        let refresh_generation = INTEGRATION_REFRESH.load(std::sync::atomic::Ordering::Relaxed);
+        let force_refresh = refresh_generation != refresh_seen;
+        if force_refresh {
+            refresh_seen = refresh_generation;
+        }
+        for integration in cfg.integrations.iter().filter(|i| i.enabled) {
+            match integration.kind.as_str() {
+                "devin" if force_refresh || tick == 0 || tick % 90 == 0 => {
+                    let integration = integration.clone();
+                    let devin_live = Arc::clone(&devin_live);
+                    std::thread::spawn(move || {
+                        if let Some(data) = fetch_dvn(&integration) {
+                            if let Ok(mut map) = devin_live.lock() {
+                                map.insert(integration.id.clone(), data);
+                            }
+                        }
+                    });
+                }
+                "worksnaps" if force_refresh || tick == 0 || tick % 30 == 0 => {
+                    let integration = integration.clone();
+                    let worksnaps_live = Arc::clone(&worksnaps_live);
+                    let worksnaps_errors = Arc::clone(&worksnaps_errors);
+                    std::thread::spawn(move || {
+                        match fetch_worksnaps(&integration) {
+                            Ok(data) => {
+                                if let Ok(mut map) = worksnaps_live.lock() {
+                                    map.insert(integration.id.clone(), data);
+                                }
+                                if let Ok(mut map) = worksnaps_errors.lock() {
+                                    map.remove(&integration.id);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut map) = worksnaps_errors.lock() {
+                                    map.insert(integration.id.clone(), err);
+                                }
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut statuses = Vec::new();
+        for integration in cfg.integrations.iter().filter(|i| i.enabled) {
+            let status = match integration.kind.as_str() {
+                "codex" => codex_status(integration),
+                "devin" => {
+                    let data = devin_live.lock().ok()
+                        .and_then(|map| map.get(&integration.id).copied());
+                    devin_status(integration, data)
+                }
+                "worksnaps" => {
+                    let data = worksnaps_live.lock().ok()
+                        .and_then(|map| map.get(&integration.id).copied());
+                    let error = worksnaps_errors.lock().ok()
+                        .and_then(|map| map.get(&integration.id).cloned());
+                    worksnaps_status(integration, data, error.as_deref())
+                }
+                _ => IntegrationStatus {
+                    id: integration.id.clone(),
+                    label: integration.label.clone(),
+                    display: "—".into(),
+                    popup: format!("{}: unknown integration type '{}'", integration.label, integration.kind),
+                    color: COLOR_DIM,
+                },
+            };
+            statuses.push(status);
+        }
+        if let Ok(mut current) = INTEGRATION_STATUSES.lock() {
+            *current = statuses;
+        }
+        tick = tick.wrapping_add(1);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
+
 fn collect_metrics() {
     use std::sync::atomic::Ordering::Relaxed;
     unsafe {
@@ -836,25 +1379,8 @@ fn collect_metrics() {
         } else {
             W_PCT.store(-1, Relaxed);
         }
-        // Codex 5h limit usage (throttled: every ~20 ticks = 10s)
-        {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            {
-                let n = N.fetch_add(1, Relaxed);
-                if n % 20 == 0 {
-                    if let Some(p) = read_cdx() {
-                        CDX_PCT.store(p, Relaxed);
-                    }
-                }
-                // Devin direct API: at start + every 15 min; fallback to json cache
-                if n % 1800 == 0 { fetch_dvn(); }
-                if n % 20 == 0 && DVN_PCT.load(Relaxed) < 0 {
-                    if let Some(d) = read_dvn() {
-                        DVN_PCT.store(d, Relaxed);
-                    }
-                }
-            }
-        }
+        // Account/integration metrics are refreshed by integration_worker so
+        // network latency never blocks the UI timer.
         // CPU temp via PawnIO
         if let Some(t) = cpu_temp() {
             pawnio_diag(&format!("cpu_temp_ready value={t}"));
@@ -871,21 +1397,24 @@ fn collect_metrics() {
         }
         // GPU via PDH
         let (q, c) = (PDH_Q.load(Relaxed) as *mut c_void, PDH_C.load(Relaxed) as *mut c_void);
-        if !q.is_null() && !c.is_null() && PdhCollectQueryData(q) == 0 {
-            let (mut sz, mut cnt) = (0u32, 0u32);
-            if PdhGetFormattedCounterArrayW(c, 0x200, &mut sz, &mut cnt, null_mut())
-                == 0x8000_07D2
-            {
-                let mut buf = vec![0u8; sz as usize];
-                if PdhGetFormattedCounterArrayW(c, 0x200, &mut sz, &mut cnt, buf.as_mut_ptr()) == 0 {
-                    let items = std::slice::from_raw_parts(buf.as_ptr() as *const PdhItem, cnt as usize);
-                    let mut mx = 0f64;
-                    for it in items {
-                        if it.fmt.status == 0 && it.fmt.val > mx {
-                            mx = it.fmt.val;
+        let (collect_fn, array_fn) = (PDH_COLLECT_FN.load(Relaxed), PDH_ARRAY_FN.load(Relaxed));
+        if !q.is_null() && !c.is_null() && collect_fn != 0 && array_fn != 0 {
+            let collect: PdhCollectQueryDataFn = std::mem::transmute(collect_fn);
+            let array: PdhGetFormattedCounterArrayWFn = std::mem::transmute(array_fn);
+            if collect(q) == 0 {
+                let (mut sz, mut cnt) = (0u32, 0u32);
+                if array(c, 0x200, &mut sz, &mut cnt, null_mut()) == 0x8000_07D2 {
+                    let mut buf = vec![0u8; sz as usize];
+                    if array(c, 0x200, &mut sz, &mut cnt, buf.as_mut_ptr()) == 0 {
+                        let items = std::slice::from_raw_parts(buf.as_ptr() as *const PdhItem, cnt as usize);
+                        let mut mx = 0f64;
+                        for it in items {
+                            if it.fmt.status == 0 && it.fmt.val > mx {
+                                mx = it.fmt.val;
+                            }
                         }
+                        GPU_PCT.store(mx.round().clamp(0.0, 100.0) as i32, Relaxed);
                     }
-                    GPU_PCT.store(mx.round().clamp(0.0, 100.0) as i32, Relaxed);
                 }
             }
         }
@@ -938,36 +1467,52 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
             let dim = 0x00C0_C0C0u32;
             let warn = 0x0000_8CFFu32; // orange (BGR)
             let white = 0x00FF_FFFFu32;
-            // usage first, separator, then temps: CPU RAM GPU C:/ W:/ | C° G°
+            // usage first, separator, then temps, then configured integrations
             let sep = 8i32;
-            let cw = ((w - 2 * sep) / 9).max(36); // min column width
-            let cells: [(&str, String, u32); 9] = [
-                ("CPU", format!("{}%", cpu), if cpu >= 80 { warn } else { white }),
-                ("RAM", format!("{}%", ram), if ram >= 80 { warn } else { white }),
-                ("GPU", gtxt, if gpu >= 80 { warn } else { white }),
-                ("C:/", format!("{}%", pct), if pct < 20 { warn } else { white }),
-                ("W:/", if wp >= 0 { format!("{}%", wp) } else { "—".into() },
+            let mut cells: Vec<(String, String, u32)> = vec![
+                ("CPU".into(), format!("{}%", cpu), if cpu >= 80 { warn } else { white }),
+                ("RAM".into(), format!("{}%", ram), if ram >= 80 { warn } else { white }),
+                ("GPU".into(), gtxt, if gpu >= 80 { warn } else { white }),
+                ("C:/".into(), format!("{}%", pct), if pct < 20 { warn } else { white }),
+                ("W:/".into(), if wp >= 0 { format!("{}%", wp) } else { "—".into() },
                  if wp < 0 { dim } else if wp < 20 { warn } else { white }),
-                ("CPU", { let ct = CPU_TEMP.load(Relaxed); if ct >= 0 { format!("{}°", ct) } else { "—".into() } }, white),
-                ("GPU", ttxt, white),
-                ("DVN", { let d = DVN_PCT.load(Relaxed); if d >= 0 { format!("{}%", d) } else { "—".into() } },
-                 if DVN_PCT.load(Relaxed) >= 0 && DVN_PCT.load(Relaxed) < 20 { warn } else { white }),
-                ("CDX", { let c = CDX_PCT.load(Relaxed); if c >= 0 { format!("{}%", (100 - c).max(0)) } else { "—".into() } },
-                 if CDX_PCT.load(Relaxed) >= 80 { warn } else { white }),
+                ("CPU".into(), { let ct = CPU_TEMP.load(Relaxed); if ct >= 0 { format!("{}°", ct) } else { "—".into() } }, white),
+                ("GPU".into(), ttxt, white),
             ];
+            if let Ok(statuses) = INTEGRATION_STATUSES.lock() {
+                for st in statuses.iter() {
+                    cells.push((st.label.clone(), st.display.clone(), st.color));
+                }
+            }
+            let weights: Vec<i32> = cells.iter()
+                .map(|(lbl, val, _)| (lbl.len().max(val.len()) as i32 + 2).max(5))
+                .collect();
+            let total_weight: i32 = weights.iter().sum::<i32>().max(1);
+            let usable = (w - 2 * sep).max(1);
+            let mut x = 2;
+            let mut separators = Vec::new();
+            let sb = CreateSolidBrush(0x0060_6060);
             for (i, (lbl, val, col)) in cells.iter().enumerate() {
-                let shift = (if i >= 5 { sep } else { 0 }) + (if i >= 7 { sep } else { 0 });
-                let x0 = i as i32 * cw + shift + 2;
-                let x1 = if i == 8 { w } else { x0 + cw - 4 };
+                let cw = if i as usize == cells.len() - 1 {
+                    (w - x).max(20)
+                } else {
+                    (usable * weights[i] / total_weight).max(20)
+                };
+                let x0 = x;
+                let x1 = (x0 + cw - 3).min(w);
                 let mut rt = Rect { left: x0, top: 0, right: x1, bottom: rows_h / 2 };
                 let mut rb = Rect { left: x0, top: rows_h / 2, right: x1, bottom: rows_h };
                 SetTextColor(dc, dim);
                 DrawTextW(dc, wide(lbl).as_ptr(), -1, &mut rt, 0x25);
                 SetTextColor(dc, *col);
                 DrawTextW(dc, wide(val).as_ptr(), -1, &mut rb, 0x25);
+                x += cw;
+                if i == 4 || i == 6 {
+                    separators.push(x + sep / 2);
+                    x += sep;
+                }
             }
-            let sb = CreateSolidBrush(0x0060_6060);
-            for sx in [5 * cw + 2, 7 * cw + sep + 2] {
+            for sx in separators {
                 let sr = Rect { left: sx, top: 3, right: sx + 1, bottom: h - 3 };
                 FillRect(dc, &sr, sb);
             }
@@ -978,6 +1523,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
             0
         }
         WM_LBUTTONUP => { toggle_popup(); 0 }
+        WM_RBUTTONUP => {
+            let owner = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+            if !owner.is_null() {
+                unsafe { show_tray_menu(owner) };
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
@@ -1004,18 +1556,44 @@ fn load_settings() {
             }
         }
     }
+    // JSON is the extensible source of truth. On first migration, preserve
+    // legacy INI layout values; fresh installs use the wider JSON defaults.
+    let json_existed = std::path::Path::new(&config_path()).exists();
+    let ini_existed = std::path::Path::new(&ini_path()).exists();
+    let mut cfg = reload_config();
+    if json_existed || !ini_existed {
+        apply_widget_config(&cfg);
+    } else {
+        cfg.widget.width = W_WIDTH.load(Relaxed);
+        cfg.widget.x_offset = W_XOFF.load(Relaxed);
+        cfg.widget.font_percent = W_FONTPC.load(Relaxed);
+        cfg.widget.bar_height = W_BARH.load(Relaxed);
+        let _ = sysmon_config::save(&config_path(), &cfg);
+        if let Ok(mut cache) = CONFIG_CACHE.lock() {
+            *cache = Some(cfg);
+        }
+    }
 }
 
 fn save_settings() {
     use std::sync::atomic::Ordering::Relaxed;
-    let s = format!(
-        "w={}\nx={}\nf={}\nb={}\n",
+    let (width, xoff, fontpc, barh) = (
         W_WIDTH.load(Relaxed),
         W_XOFF.load(Relaxed),
         W_FONTPC.load(Relaxed),
-        W_BARH.load(Relaxed)
+        W_BARH.load(Relaxed),
     );
+    let s = format!("w={width}\nx={xoff}\nf={fontpc}\nb={barh}\n");
     let _ = std::fs::write(ini_path(), s);
+    let mut cfg = config_snapshot();
+    cfg.widget.width = width;
+    cfg.widget.x_offset = xoff;
+    cfg.widget.font_percent = fontpc;
+    cfg.widget.bar_height = barh;
+    let _ = sysmon_config::save(&config_path(), &cfg);
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        *cache = Some(cfg);
+    }
 }
 
 unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -1175,46 +1753,11 @@ fn popup_lines() -> Vec<String> {
     let (ct, gt, gp) = (CPU_TEMP.load(Relaxed), GPU_TEMP.load(Relaxed), GPU_PCT.load(Relaxed));
     v.push(format!("CPU Temp: {}{}", if ct >= 0 { format!("{} °C", ct) } else { "—".into() },
         if gp >= 0 { format!(" GPU: {}% {}", gp, if gt >= 0 { format!("{} °C", gt) } else { String::new() }) } else { String::new() }));
-    let c = CDX_PCT.load(Relaxed);
-    let cr = CDX_RESET.load(Relaxed);
-    let cache_txt = std::env::var("USERPROFILE").ok()
-        .and_then(|h| std::fs::read_to_string(format!("{h}\\.codex\\limits_cache.json")).ok())
-        .unwrap_or_default();
-    let field = |k: &str| -> String {
-        cache_txt.find(k).and_then(|i| {
-            let rest = &cache_txt[i + k.len()..];
-            let rest = rest.strip_prefix('"').unwrap_or(rest);
-            let v: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.').collect();
-            if v.is_empty() { None } else { Some(v) }
-        }).unwrap_or_else(|| "?".into())
-    };
-    let acct = field("\"acct\":");
-    let sec = CDX_SEC.load(Relaxed);
-    let sr = field("\"secondary_reset\":").parse::<i64>().unwrap_or(0);
-    v.push(format!("Codex [{}]: {}{}", acct, if c >= 0 {
-        if cr > 0 { format!("{}% 5h ({})", 100 - c, local_hhmm(cr)) } else { format!("{}% 5h", 100 - c) }
-    } else { "— 5h".into() },
-        if sec >= 0 { format!(" {}% weekly{}", 100 - sec,
-            if sr > 0 { format!(" ({})", local_dmhm(sr)) } else { String::new() }) } else { String::new() }));
-    let dv = std::env::var("USERPROFILE").ok()
-        .and_then(|h| std::fs::read_to_string(format!("{h}\\.devin_usage.json")).ok())
-        .unwrap_or_default();
-    let dnum = |k: &str| -> Option<i64> {
-        let i = dv.find(k)? + k.len();
-        let rest = dv[i..].trim_start();
-        let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
-        v.parse::<f64>().ok().map(|f| f as i64)
-    };
-    let (dp, dr, db) = (DVN_PCT.load(Relaxed), DVN_RESET.load(Relaxed), DVN_BAL.load(Relaxed));
-    v.push(match (if dp >= 0 { Some(dp as i64) } else { dnum("\"weekly_left\":") }) {
-        Some(l) => {
-            let r = if dr > 0 { dr } else { dnum("\"resets_at\":").unwrap_or(0) };
-            let bal = if db >= 0 { format!(" ${:.2}", db as f64 / 1e6) } else { String::new() };
-            format!("Devin [main]: {}% weekly{}{}", l,
-                if r > 0 { format!(" ({})", local_dmhm(r)) } else { String::new() }, bal)
+    if let Ok(statuses) = INTEGRATION_STATUSES.lock() {
+        for st in statuses.iter() {
+            v.push(st.popup.clone());
         }
-        None => "Devin [main]: — weekly".to_string(),
-    });
+    }
     v
 }
 
@@ -1310,6 +1853,44 @@ fn toggle_popup() {
     }
 }
 
+fn execute_custom_action(hwnd: HWND, index: usize) {
+    let cfg = config_snapshot();
+    let Some(action) = cfg.actions.iter().filter(|a| a.enabled).nth(index) else { return };
+    let dir = exe_dir();
+    let path = expand_path(&action.path, &dir);
+    let args = expand_path(&action.args, &dir);
+    let verb = action.verb.clone();
+    let workdir = expand_path(&action.working_dir, &dir);
+    let path_w = wide(&path);
+    let args_w = wide(&args);
+    let verb_w = wide(&verb);
+    let workdir_w = wide(&workdir);
+    unsafe {
+        let result = ShellExecuteW(
+            hwnd,
+            if verb.is_empty() { std::ptr::null() } else { verb_w.as_ptr() },
+            path_w.as_ptr(),
+            if args.is_empty() { std::ptr::null() } else { args_w.as_ptr() },
+            if workdir.is_empty() { std::ptr::null() } else { workdir_w.as_ptr() },
+            5,
+        );
+        if result <= 32 {
+            let text = format!("Could not start '{}':\n{path}", action.label);
+            MessageBoxW(hwnd, wide(&text).as_ptr(), wide("DeskUtils action").as_ptr(), 0x10);
+        }
+    }
+}
+
+fn open_config_file(hwnd: HWND) {
+    let path = config_path();
+    let args = format!("\"{path}\"");
+    let args_w = wide(&args);
+    let notepad_w = wide("notepad.exe");
+    unsafe {
+        ShellExecuteW(hwnd, std::ptr::null(), notepad_w.as_ptr(), args_w.as_ptr(), std::ptr::null(), 5);
+    }
+}
+
 fn update_tray(hwnd: HWND) {
     let cs = c_space();
 
@@ -1325,7 +1906,7 @@ fn update_tray(hwnd: HWND) {
             cb_size: std::mem::size_of::<NotifyIconData>() as u32,
             hwnd,
             uid: 1,
-            flags: NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            flags: NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_GUID,
             msg: WM_TRAY,
             icon: make_icon(free, total),
             tip: [0u16; 128],
@@ -1335,7 +1916,7 @@ fn update_tray(hwnd: HWND) {
             timeout_or_version: 0,
             info_title: [0u16; 64],
             info_flags: 0,
-            guid_item: [0u8; 16],
+            guid_item: TRAY_GUID,
             balloon_icon: null_mut(),
         };
         for (i, c) in tip.encode_utf16().take(127).enumerate() {
@@ -1348,6 +1929,27 @@ fn update_tray(hwnd: HWND) {
             }
         }
     }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let mut p = Point { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    let m = CreatePopupMenu();
+    let cfg = config_snapshot();
+    for (i, action) in cfg.actions.iter().filter(|a| a.enabled).enumerate() {
+        AppendMenuW(m, MF_STRING, ID_ACTION_BASE + i, wide(&action.label).as_ptr());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(m, MF_STRING, ID_REFRESH, wide("Refresh").as_ptr());
+    AppendMenuW(m, MF_STRING, ID_SETTINGS, wide("Widget settings").as_ptr());
+    AppendMenuW(m, MF_STRING, ID_OPEN_CONFIG, wide("Open config").as_ptr());
+    AppendMenuW(m, MF_STRING, ID_RESTART_ADMIN, wide("Restart (admin)").as_ptr());
+    let wf = if WIDGET_ON.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 };
+    AppendMenuW(m, wf, ID_WIDGET, wide("Taskbar widget").as_ptr());
+    AppendMenuW(m, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
+    DestroyMenu(m);
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -1376,44 +1978,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
             // v4: lParam = (uID << 16) | mouse event
             let ev = (l & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
-                let mut p = Point { x: 0, y: 0 };
-                GetCursorPos(&mut p);
-                let m = CreatePopupMenu();
-                AppendMenuW(m, MF_STRING, ID_OPEN, wide("Open diskhound").as_ptr());
-                AppendMenuW(m, MF_STRING, ID_OPEN_ADMIN, wide("Open as administrator").as_ptr());
-                AppendMenuW(m, MF_STRING, ID_REFRESH, wide("Refresh").as_ptr());
-                AppendMenuW(m, MF_STRING, ID_RESTART_ADMIN, wide("Restart (admin)").as_ptr());
-                AppendMenuW(m, MF_STRING, ID_SCROLL, wide("Open ScrollShot").as_ptr());
-                let wf = if WIDGET_ON.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 };
-                AppendMenuW(m, wf, ID_WIDGET, wide("Taskbar widget").as_ptr());
-                AppendMenuW(m, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
-                SetForegroundWindow(hwnd);
-                TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
-                DestroyMenu(m);
+                show_tray_menu(hwnd);
             }
             0
         }
         WM_COMMAND => match w {
-            ID_OPEN => {
-                let exe = format!("{}\\diskhound.exe", exe_dir());
-                ShellExecuteW(hwnd, std::ptr::null(), wide(&exe).as_ptr(), std::ptr::null(), std::ptr::null(), 5);
-                0
-            }
-            ID_OPEN_ADMIN => {
-                let exe = format!("{}\\diskhound.exe", exe_dir());
-                unsafe {
-                    ShellExecuteW(hwnd, wide("runas").as_ptr(), wide(&exe).as_ptr(), std::ptr::null(), std::ptr::null(), 5);
-                }
-                0
-            }
             ID_REFRESH => {
+                INTEGRATION_REFRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cfg = reload_config();
+                apply_widget_config(&cfg);
                 update_tray(hwnd);
+                park_widget();
                 0
             }
-            ID_SCROLL => {
-                let py = "C:\\Program Files\\Python312\\pythonw.exe";
-                let script = format!("{}/tools/scrollshot/scrollshot.py", exe_dir());
-                ShellExecuteW(hwnd, std::ptr::null(), wide(py).as_ptr(), wide(&format!("\"{}\"", script)).as_ptr(), std::ptr::null(), 1);
+            ID_OPEN_CONFIG => {
+                open_config_file(hwnd);
+                0
+            }
+            ID_SETTINGS => {
+                open_settings(hwnd);
                 0
             }
             ID_WIDGET => {
@@ -1432,7 +2015,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                         cb_size: std::mem::size_of::<NotifyIconData>() as u32,
                         hwnd,
                         uid: 1,
-                        flags: 0,
+                        flags: NIF_GUID,
                         msg: 0,
                         icon: null_mut(),
                         tip: [0u16; 128],
@@ -1442,7 +2025,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                         timeout_or_version: 0,
                         info_title: [0u16; 64],
                         info_flags: 0,
-                        guid_item: [0u8; 16],
+                        guid_item: TRAY_GUID,
                         balloon_icon: null_mut(),
                     };
                     Shell_NotifyIconW(NIM_DELETE, &mut d);
@@ -1455,7 +2038,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                     cb_size: std::mem::size_of::<NotifyIconData>() as u32,
                     hwnd,
                     uid: 1,
-                    flags: 0,
+                    flags: NIF_GUID,
                     msg: 0,
                     icon: null_mut(),
                     tip: [0u16; 128],
@@ -1465,11 +2048,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                     timeout_or_version: 0,
                     info_title: [0u16; 64],
                     info_flags: 0,
-                    guid_item: [0u8; 16],
+                    guid_item: TRAY_GUID,
                     balloon_icon: null_mut(),
                 };
                 Shell_NotifyIconW(NIM_DELETE, &mut d);
                 DestroyWindow(hwnd);
+                0
+            }
+            _ if w >= ID_ACTION_BASE && w < ID_ACTION_BASE + 500 => {
+                execute_custom_action(hwnd, w - ID_ACTION_BASE);
                 0
             }
             _ => 0,
@@ -1551,6 +2138,7 @@ pub fn main() {
         }
         // hidden message window
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("disktray").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), inst, null_mut());
+        MAIN_HWND.store(hwnd as usize, std::sync::atomic::Ordering::Relaxed);
         // taskbar widget window class + instance
         let wclass = wide("sysmon_widget");
         let wwc = WndClassEx {
@@ -1581,7 +2169,7 @@ pub fn main() {
             cb_size: std::mem::size_of::<NotifyIconData>() as u32,
             hwnd,
             uid: 1,
-            flags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            flags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_GUID,
             msg: WM_TRAY,
             icon: make_icon(1, 1),
             tip: {
@@ -1597,7 +2185,7 @@ pub fn main() {
             timeout_or_version: 0,
             info_title: [0u16; 64],
             info_flags: 0,
-            guid_item: [0u8; 16],
+            guid_item: TRAY_GUID,
             balloon_icon: null_mut(),
         };
         Shell_NotifyIconW(NIM_ADD, &mut d);
@@ -1610,6 +2198,7 @@ pub fn main() {
         SetTimer(hwnd, 3, 10, 0);
         SetWindowsHookExW(14 /* WH_MOUSE_LL */, mouse_hook as usize, std::ptr::null_mut(), 0);
         load_settings();
+        std::thread::spawn(integration_worker);
         init_pdh();
         init_nvml();
         init_pawnio();
@@ -1630,5 +2219,59 @@ pub fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ts: i64, minutes: i64) -> String {
+        format!(
+            "<time_entry><from_timestamp>{ts}</from_timestamp><duration_in_minutes>{minutes}</duration_in_minutes></time_entry>"
+        )
+    }
+
+    #[test]
+    fn parses_today_and_week_minutes() {
+        // 2026-12-11 11:00 UTC; midday avoids date-boundary timezone flakiness.
+        let now = 1_796_992_800;
+        let xml = format!(
+            "<time_entries>{}{}{}</time_entries>",
+            entry(1_796_983_201, 10), // 2026-12-11 10:00 UTC
+            entry(1_796_983_801, 10),
+            entry(1_796_920_801, 10)  // earlier the same Monday-starting week
+        );
+        assert_eq!(parse_worksnaps_minutes(&xml, now), (20, 30));
+    }
+
+    #[test]
+    fn formats_compact_hour_labels() {
+        assert_eq!(hours_label(300), "5h");
+        assert_eq!(hours_label(150), "2.5h");
+    }
+
+    #[test]
+    fn applies_worksnaps_color_rules() {
+        let target = 40 * 60;
+        assert_eq!(worksnaps_color(3 * 60 + 59, 30 * 60, target), COLOR_RED);
+        assert_eq!(worksnaps_color(4 * 60, 40 * 60, target), COLOR_WHITE);
+        assert_eq!(worksnaps_color(8 * 60, 30 * 60, target), COLOR_WHITE);
+        assert_eq!(worksnaps_color(5 * 60, 40 * 60 + 1, target), COLOR_YELLOW);
+        assert_eq!(worksnaps_color(8 * 60 + 1, 30 * 60, target), COLOR_YELLOW);
+    }
+
+    #[test]
+    fn encodes_basic_auth_base64() {
+        assert_eq!(base64_encode(b"token:ignored"), "dG9rZW46aWdub3JlZA==");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+    }
+
+    #[test]
+    #[ignore = "requires WORKSNAPS_API_KEY and network access"]
+    fn wininet_live_worksnaps_projects() {
+        let token = std::env::var("WORKSNAPS_API_KEY").expect("WORKSNAPS_API_KEY required");
+        let xml = wininet_get("https://api.worksnaps.com/api/projects.xml", &token).unwrap();
+        assert!(xml.contains("<projects>"), "unexpected response prefix");
     }
 }

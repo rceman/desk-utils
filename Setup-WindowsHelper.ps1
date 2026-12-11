@@ -1,0 +1,113 @@
+# DeskUtils Windows setup: build, install, autostart, and launch the always-on tray.
+# Run from a Windows checkout of this repository:
+#   powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1
+# Elevated CPU-temperature mode (run setup itself as Administrator):
+#   powershell -ExecutionPolicy Bypass -File .\Setup-WindowsHelper.ps1 -Elevated
+
+param(
+    [string]$InstallDir = 'C:\Tools\diskhound',
+    [switch]$NoBuild,
+    [switch]$Elevated,
+    [switch]$PersistWorksnapsKey
+)
+
+$ErrorActionPreference = 'Stop'
+$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
+$TraySource = Join-Path $TargetDir 'release\sysmon_tray.exe'
+$DiskSource = Join-Path $TargetDir 'release\diskhound.exe'
+$TrayExe = Join-Path $InstallDir 'sysmon_tray.exe'
+
+if (-not $NoBuild) {
+    Push-Location $RepoRoot
+    try {
+        cargo build --release --bin sysmon_tray
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed for sysmon_tray with exit code $LASTEXITCODE" }
+        cargo build --release --bin diskhound
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'diskhound build failed; the tray will still be installed and any existing diskhound.exe will be kept.'
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path $TraySource)) { throw "Missing $TraySource. Build first or omit -NoBuild." }
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+# Stop only the tray instance running from this install location.
+$existing = Get-CimInstance Win32_Process -Filter "Name='sysmon_tray.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -eq $TrayExe }
+foreach ($p in $existing) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 500
+
+Copy-Item $TraySource $TrayExe -Force
+if (Test-Path $DiskSource) { Copy-Item $DiskSource (Join-Path $InstallDir 'diskhound.exe') -Force }
+foreach ($extra in @('diskhound.exe.manifest', 'diskhound.ico')) {
+    $src = Join-Path $RepoRoot $extra
+    if (Test-Path $src) { Copy-Item $src (Join-Path $InstallDir $extra) -Force }
+}
+
+$toolTarget = Join-Path $InstallDir 'tools\scrollshot'
+New-Item -ItemType Directory -Force -Path $toolTarget | Out-Null
+$toolSource = Join-Path $RepoRoot 'tools\scrollshot'
+if (Test-Path $toolSource) {
+    Get-ChildItem $toolSource -File |
+        Where-Object { $_.Extension -in '.py', '.cmd', '.md' } |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $toolTarget $_.Name) -Force }
+}
+
+# Keep the Worksnaps token out of source/config when requested: store it as a
+# per-user environment variable so the tray can read it after reboot/logon.
+if ($PersistWorksnapsKey) {
+    if (-not $env:WORKSNAPS_API_KEY) {
+        throw 'WORKSNAPS_API_KEY is not set in the current shell; refusing to persist an empty key.'
+    }
+    [Environment]::SetEnvironmentVariable('WORKSNAPS_API_KEY', $env:WORKSNAPS_API_KEY, 'User')
+    Write-Host 'Persisted WORKSNAPS_API_KEY as a per-user environment variable.'
+}
+
+$shell = New-Object -ComObject WScript.Shell
+$startupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'DeskUtils Tray.lnk'
+$taskName = 'DeskUtils Tray'
+
+if ($Elevated) {
+    # Highest-privilege logon task: required for CPU temperature through PawnIO.
+    $action = New-ScheduledTaskAction -Execute $TrayExe -WorkingDirectory $InstallDir
+    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+    Remove-Item $startupLink -Force -ErrorAction SilentlyContinue
+    Write-Host "Registered elevated logon task '$taskName'."
+} else {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    $shortcut = $shell.CreateShortcut($startupLink)
+    $shortcut.TargetPath = $TrayExe
+    $shortcut.WorkingDirectory = $InstallDir
+    $shortcut.IconLocation = "$TrayExe,0"
+    $shortcut.Description = 'DeskUtils always-on Windows helper tray'
+    $shortcut.Save()
+    Write-Host "Installed startup shortcut: $startupLink"
+}
+
+# Start Menu entry for manual recovery/launch.
+$startMenuDir = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs\DeskUtils'
+New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+$menuShortcut = $shell.CreateShortcut((Join-Path $startMenuDir 'DeskUtils Tray.lnk'))
+$menuShortcut.TargetPath = $TrayExe
+$menuShortcut.WorkingDirectory = $InstallDir
+$menuShortcut.IconLocation = "$TrayExe,0"
+$menuShortcut.Description = 'DeskUtils always-on Windows helper tray'
+$menuShortcut.Save()
+
+if ($Elevated) {
+    Start-ScheduledTask -TaskName $taskName
+} else {
+    Start-Process -FilePath $TrayExe -WorkingDirectory $InstallDir
+}
+
+Write-Host "DeskUtils installed to $InstallDir"
+Write-Host 'Right-click the tray icon -> Open config to edit actions/integrations.'
+Write-Host 'Worksnaps reads WORKSNAPS_API_KEY from the user environment, or api_key in sysmon_tray.json.'

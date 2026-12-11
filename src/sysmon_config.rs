@@ -1,0 +1,225 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetConfig {
+    pub width: i32,
+    pub x_offset: i32,
+    pub font_percent: i32,
+    pub bar_height: i32,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            width: 420,
+            x_offset: 0,
+            font_percent: 60,
+            bar_height: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub label: String,
+    pub enabled: bool,
+    pub cache_path: String,
+    pub credentials_path: String,
+    pub sessions_path: String,
+    pub project_id: u32,
+    pub user_id: u32,
+    pub weekly_target_hours: f64,
+    pub api_key: String,
+}
+
+impl Default for IntegrationConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: String::new(),
+            label: String::new(),
+            enabled: true,
+            cache_path: String::new(),
+            credentials_path: String::new(),
+            sessions_path: String::new(),
+            project_id: 0,
+            user_id: 0,
+            weekly_target_hours: 40.0,
+            api_key: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionConfig {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub args: String,
+    pub verb: String,
+    pub working_dir: String,
+    pub enabled: bool,
+}
+
+impl Default for ActionConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            path: String::new(),
+            args: String::new(),
+            verb: String::new(),
+            working_dir: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    pub widget: WidgetConfig,
+    pub integrations: Vec<IntegrationConfig>,
+    pub actions: Vec<ActionConfig>,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            widget: WidgetConfig::default(),
+            integrations: vec![
+                IntegrationConfig {
+                    id: "devin-main".into(),
+                    kind: "devin".into(),
+                    label: "DVN".into(),
+                    cache_path: r"%USERPROFILE%\.devin_usage.json".into(),
+                    ..IntegrationConfig::default()
+                },
+                IntegrationConfig {
+                    id: "codex-main".into(),
+                    kind: "codex".into(),
+                    label: "CDX".into(),
+                    cache_path: r"%USERPROFILE%\.codex\limits_cache.json".into(),
+                    sessions_path: r"%USERPROFILE%\.codex\sessions".into(),
+                    ..IntegrationConfig::default()
+                },
+                IntegrationConfig {
+                    id: "worksnaps".into(),
+                    kind: "worksnaps".into(),
+                    label: "WRK".into(),
+                    ..IntegrationConfig::default()
+                },
+            ],
+            actions: vec![
+                ActionConfig {
+                    id: "diskhound".into(),
+                    label: "Open diskhound".into(),
+                    path: r"{exe_dir}\diskhound.exe".into(),
+                    ..ActionConfig::default()
+                },
+                ActionConfig {
+                    id: "diskhound-admin".into(),
+                    label: "Open diskhound as administrator".into(),
+                    path: r"{exe_dir}\diskhound.exe".into(),
+                    verb: "runas".into(),
+                    ..ActionConfig::default()
+                },
+                ActionConfig {
+                    id: "scrollshot".into(),
+                    label: "Open ScrollShot".into(),
+                    path: r"C:\Program Files\Python312\pythonw.exe".into(),
+                    args: r#""{exe_dir}\tools\scrollshot\scrollshot.py""#.into(),
+                    ..ActionConfig::default()
+                },
+                ActionConfig {
+                    id: "video-toolkit".into(),
+                    label: "Open VideoToolkit".into(),
+                    path: r"C:\Tools\VideoToolkit\VideoToolkit.exe".into(),
+                    ..ActionConfig::default()
+                },
+            ],
+        }
+    }
+}
+
+pub fn load_or_default(path: &str) -> TrayConfig {
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        let txt = txt.trim_start_matches('\u{feff}');
+        if let Ok(cfg) = serde_json::from_str::<TrayConfig>(txt) {
+            return cfg;
+        }
+        let backup = format!("{path}.bad");
+        let _ = std::fs::copy(path, backup);
+    }
+    let cfg = TrayConfig::default();
+    let _ = save(path, &cfg);
+    cfg
+}
+
+pub fn save(path: &str, cfg: &TrayConfig) -> std::io::Result<()> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let txt = serde_json::to_string_pretty(cfg).unwrap_or_default();
+    std::fs::write(path, txt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_utf8_bom_and_preserves_bad_json() {
+        let base = std::env::temp_dir().join(format!(
+            "desk-utils-config-test-{}-good.json",
+            std::process::id()
+        ));
+        std::fs::write(&base, "\u{feff}{\"widget\":{\"width\":555}}").unwrap();
+        let parsed = load_or_default(base.to_str().unwrap());
+        assert_eq!(parsed.widget.width, 555);
+        let _ = std::fs::remove_file(&base);
+
+        let bad = std::env::temp_dir().join(format!(
+            "desk-utils-config-test-{}-bad.json",
+            std::process::id()
+        ));
+        std::fs::write(&bad, "not json").unwrap();
+        let _ = load_or_default(bad.to_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.bad", bad.display())).unwrap(),
+            "not json"
+        );
+        let _ = std::fs::remove_file(&bad);
+        let _ = std::fs::remove_file(format!("{}.bad", bad.display()));
+    }
+}
+
+pub fn expand_path(input: &str, exe_dir: &str) -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let mut out = input
+        .replace("{exe_dir}", exe_dir)
+        .replace("{home}", &home)
+        .replace("%USERPROFILE%", &home)
+        .replace("%userprofile%", &home);
+    loop {
+        let Some(start) = out.find('%') else { break };
+        let Some(end_rel) = out[start + 1..].find('%') else {
+            break;
+        };
+        let end = start + 1 + end_rel;
+        let name = out[start + 1..end].to_string();
+        let value = std::env::var(&name).unwrap_or_default();
+        let token = format!("%{name}%");
+        out = out.replacen(&token, &value, 1);
+        if value.is_empty() {
+            break;
+        }
+    }
+    out
+}
