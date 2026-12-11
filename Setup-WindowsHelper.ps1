@@ -58,13 +58,34 @@ if (-not $NoBuild) {
 if (-not (Test-Path $TraySource)) { throw "Missing $TraySource. Build first or omit -NoBuild." }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-# Stop only the tray instance running from this install location.
-$existing = Get-CimInstance Win32_Process -Filter "Name='sysmon_tray.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -eq $TrayExe }
+# Stop the tray instance locking this install location. Windows hides
+# ExecutablePath/CommandLine for elevated processes, and the tray is a singleton,
+# so an inaccessible sysmon_tray.exe process is also treated as the instance to replace.
+function Get-TrayProcessesToStop {
+    Get-CimInstance Win32_Process -Filter "Name='sysmon_tray.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $TrayExe -or [string]::IsNullOrWhiteSpace($_.ExecutablePath) }
+}
+
+$existing = @(Get-TrayProcessesToStop)
 foreach ($p in $existing) {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
 }
-Start-Sleep -Milliseconds 500
+Start-Sleep -Milliseconds 800
+
+$stillRunning = @(Get-TrayProcessesToStop)
+if ($stillRunning.Count -gt 0) {
+    $taskkillArgs = '/F ' + (($stillRunning | ForEach-Object { "/PID $($_.ProcessId)" }) -join ' ')
+    try {
+        Start-Process -FilePath 'taskkill.exe' -ArgumentList $taskkillArgs -Verb RunAs -Wait -ErrorAction Stop
+    } catch {
+        throw "Could not stop the already-running sysmon_tray.exe. Close it from the tray menu or approve the UAC prompt, then rerun the installer."
+    }
+    Start-Sleep -Milliseconds 800
+    $stillRunning = @(Get-TrayProcessesToStop)
+    if ($stillRunning.Count -gt 0) {
+        throw 'The old sysmon_tray.exe is still running; close it from the tray menu, then rerun the installer.'
+    }
+}
 
 if ($TraySource -ne $TrayExe) { Copy-Item $TraySource $TrayExe -Force }
 $diskTarget = Join-Path $InstallDir 'diskhound.exe'
