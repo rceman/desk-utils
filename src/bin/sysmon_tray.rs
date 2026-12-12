@@ -1657,20 +1657,31 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                         DrawTextW(dc, wide(val).as_ptr(), -1, &mut measure, 0x400 | 0x20);
                         measure.right
                     };
-                    (label_width.max(value_width) + 14).max(28)
+                    (label_width.max(value_width) + 8).max(24)
                 })
                 .collect();
             let total_weight: i32 = weights.iter().sum::<i32>().max(1);
-            let usable = (w - 2 * sep).max(1);
+            let cell_space = (w - 2 * sep - 4).max(cells.len() as i32 * 12);
+            let mut edges = Vec::with_capacity(cells.len() + 1);
+            edges.push(0i32);
+            let mut weight_acc = 0i32;
+            for (i, weight) in weights.iter().enumerate() {
+                weight_acc += weight;
+                edges.push(if i + 1 == cells.len() {
+                    cell_space
+                } else {
+                    cell_space * weight_acc / total_weight
+                });
+            }
+            let cell_widths: Vec<i32> = edges
+                .windows(2)
+                .map(|edge| (edge[1] - edge[0]).max(12))
+                .collect();
             let mut x = 2;
             let mut separators = Vec::new();
             let sb = CreateSolidBrush(0x0060_6060);
             for (i, (lbl, val, col, segments)) in cells.iter().enumerate() {
-                let cw = if i as usize == cells.len() - 1 {
-                    (w - x).max(20)
-                } else {
-                    (usable * weights[i] / total_weight).max(20)
-                };
+                let cw = cell_widths[i];
                 let x0 = x;
                 let x1 = (x0 + cw - 3).min(w);
                 let mut rt = Rect { left: x0, top: 0, right: x1, bottom: rows_h / 2 };
