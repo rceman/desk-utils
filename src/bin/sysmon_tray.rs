@@ -1269,9 +1269,9 @@ fn compact_hours(minutes: i64, decimal_places: u32) -> String {
     let hours = minutes as f64 / 60.0;
     let precision = decimal_places.min(2) as usize;
     if precision == 0 {
-        format!("{}", hours.round() as i64)
+        format!("{}h", hours.round() as i64)
     } else {
-        format!("{:.*}", precision, hours)
+        format!("{:.*}h", precision, hours)
     }
 }
 
@@ -1646,7 +1646,19 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                 }
             }
             let weights: Vec<i32> = cells.iter()
-                .map(|(lbl, val, _, _)| (lbl.len().max(val.len()) as i32 + 2).max(5))
+                .map(|(lbl, val, _, _)| {
+                    let label_width = {
+                        let mut measure = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                        DrawTextW(dc, wide(lbl).as_ptr(), -1, &mut measure, 0x400 | 0x20);
+                        measure.right
+                    };
+                    let value_width = {
+                        let mut measure = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                        DrawTextW(dc, wide(val).as_ptr(), -1, &mut measure, 0x400 | 0x20);
+                        measure.right
+                    };
+                    (label_width.max(value_width) + 14).max(28)
+                })
                 .collect();
             let total_weight: i32 = weights.iter().sum::<i32>().max(1);
             let usable = (w - 2 * sep).max(1);
@@ -2540,8 +2552,8 @@ mod tests {
         assert_eq!(hours_label(150, 0), "3h");
         assert_eq!(hours_label(150, 1), "2.5h");
         assert_eq!(hours_label(151, 2), "2.52h");
-        assert_eq!(compact_hours(150, 0), "3");
-        assert_eq!(compact_hours(150, 1), "2.5");
+        assert_eq!(compact_hours(150, 0), "3h");
+        assert_eq!(compact_hours(150, 1), "2.5h");
     }
 
     #[test]

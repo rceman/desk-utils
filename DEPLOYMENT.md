@@ -83,8 +83,8 @@ $env:WORKSNAPS_API_KEY = '<token>'
 .\Setup-WindowsHelper.ps1 -PersistWorksnapsKey
 ```
 
-The widget cell is compact `WRK day/week/month` in hours without an `h` suffix
-(for example `8/35/123`). **Widget settings** exposes `WRK dec` (`0` by default,
+The widget cell is compact `WORKSNAPS day/week/month` in hours
+(for example `8h/35h/123h`). **Widget settings** exposes `WRK dec` (`0` by default,
 `1`/`2` for decimal places). Day/week/month segments are colored independently:
 orange for a workday daily warning under 4h or the Thursday weekly warning when
 40h can no longer be closed with 18h over the next two days; yellow for daily

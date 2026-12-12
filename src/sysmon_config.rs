@@ -12,7 +12,7 @@ pub struct WidgetConfig {
 impl Default for WidgetConfig {
     fn default() -> Self {
         Self {
-            width: 420,
+            width: 560,
             x_offset: 0,
             font_percent: 60,
             bar_height: 3,
@@ -100,7 +100,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: 4,
             widget: WidgetConfig::default(),
             integrations: vec![
                 IntegrationConfig {
@@ -121,7 +121,7 @@ impl Default for TrayConfig {
                 IntegrationConfig {
                     id: "worksnaps".into(),
                     kind: "worksnaps".into(),
-                    label: "WRK".into(),
+                    label: "WORKSNAPS".into(),
                     ..IntegrationConfig::default()
                 },
             ],
@@ -192,6 +192,20 @@ fn migrate_config(cfg: &mut TrayConfig) -> bool {
         cfg.config_version = 3;
         changed = true;
     }
+    if cfg.config_version < 4 {
+        if let Some(integration) = cfg
+            .integrations
+            .iter_mut()
+            .find(|integration| integration.id == "worksnaps" && integration.label == "WRK")
+        {
+            integration.label = "WORKSNAPS".into();
+        }
+        if cfg.widget.width == 420 {
+            cfg.widget.width = 560;
+        }
+        cfg.config_version = 4;
+        changed = true;
+    }
     changed
 }
 
@@ -233,7 +247,7 @@ mod tests {
         std::fs::write(&base, "\u{feff}{\"widget\":{\"width\":555}}").unwrap();
         let parsed = load_or_default(base.to_str().unwrap());
         assert_eq!(parsed.widget.width, 555);
-        assert_eq!(parsed.config_version, 3);
+        assert_eq!(parsed.config_version, 4);
         assert!(parsed
             .actions
             .iter()
