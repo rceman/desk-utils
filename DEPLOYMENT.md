@@ -83,10 +83,16 @@ $env:WORKSNAPS_API_KEY = '<token>'
 .\Setup-WindowsHelper.ps1 -PersistWorksnapsKey
 ```
 
-The widget cell is `WRK today/week` in hours. Colors: red when today is under
-4h, yellow when today is over 8h or the week exceeds `weekly_target_hours`
-(default 40h). Project/user IDs are auto-discovered when left at `0`; they can
-be pinned in JSON if the API token can access multiple projects/users.
+The widget cell is compact `WRK day/week/month` in hours without an `h` suffix
+(for example `8/35/123`). **Widget settings** exposes `WRK dec` (`0` by default,
+`1`/`2` for decimal places). Day/week/month segments are colored independently:
+orange for a workday daily warning under 4h or the Thursday weekly warning when
+40h can no longer be closed with 18h over the next two days; yellow for daily
+over 8h, weekly over 40h, or monthly over 160h; otherwise white. The popup shows
+worked/target/left/overtime for today, this week, and this month; the month
+target is calculated as Mon-Fri workdays × 8h. Project/user IDs are
+auto-discovered when left at `0`; they can be pinned in JSON if the API token
+can access multiple projects/users.
 
 ## Paths
 

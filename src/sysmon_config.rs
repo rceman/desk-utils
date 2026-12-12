@@ -34,6 +34,7 @@ pub struct IntegrationConfig {
     pub project_id: u32,
     pub user_id: u32,
     pub weekly_target_hours: f64,
+    pub decimal_places: u32,
     pub api_key: String,
 }
 
@@ -50,6 +51,7 @@ impl Default for IntegrationConfig {
             project_id: 0,
             user_id: 0,
             weekly_target_hours: 40.0,
+            decimal_places: 0,
             api_key: String::new(),
         }
     }

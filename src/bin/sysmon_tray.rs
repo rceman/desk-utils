@@ -203,6 +203,7 @@ struct IntegrationStatus {
     display: String,
     popup: String,
     color: u32,
+    segments: Vec<(String, u32)>,
 }
 
 static INTEGRATION_STATUSES: std::sync::Mutex<Vec<IntegrationStatus>> = std::sync::Mutex::new(Vec::new());
@@ -1006,7 +1007,7 @@ fn codex_status(cfg: &IntegrationConfig) -> IntegrationStatus {
             if secondary_reset > 0 { format!(" ({})", local_dmhm(secondary_reset)) } else { String::new() }
         )).unwrap_or_default()
     );
-    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color, segments: Vec::new() }
 }
 
 fn read_devin_cache(path: &str) -> Option<(i32, i64, i64)> {
@@ -1046,7 +1047,7 @@ fn devin_status(cfg: &IntegrationConfig, live: Option<DvnData>) -> IntegrationSt
     } else {
         format!("Devin [{}]: — weekly", cfg.label)
     };
-    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+    IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color, segments: Vec::new() }
 }
 
 fn unix_now() -> i64 {
@@ -1192,11 +1193,13 @@ fn local_day_parts(epoch: i64) -> Option<(i64, i64)> {
     Some((days, st.dow as i64))
 }
 
-fn parse_worksnaps_minutes(xml: &str, now: i64) -> (i64, i64) {
-    let Some((today_days, today_dow)) = local_day_parts(now) else { return (0, 0) };
+fn parse_worksnaps_minutes(xml: &str, now: i64) -> (i64, i64, i64) {
+    let Some((today_days, today_dow)) = local_day_parts(now) else { return (0, 0, 0) };
+    let Some(today_parts) = local_st(now) else { return (0, 0, 0) };
     let week_start = today_days - ((today_dow + 6) % 7); // Monday = first day
     let mut today_minutes = 0i64;
     let mut week_minutes = 0i64;
+    let mut month_minutes = 0i64;
     let mut rest = xml;
     while let Some(start) = rest.find("<time_entry>") {
         let after = &rest[start + 12..];
@@ -1210,15 +1213,20 @@ fn parse_worksnaps_minutes(xml: &str, now: i64) -> (i64, i64) {
             if days == today_days { today_minutes += minutes; }
             if days >= week_start && days <= today_days { week_minutes += minutes; }
         }
+        if let Some(parts) = local_st(ts) {
+            if parts.year == today_parts.year && parts.month == today_parts.month {
+                month_minutes += minutes;
+            }
+        }
     }
-    (today_minutes, week_minutes)
+    (today_minutes, week_minutes, month_minutes)
 }
 
 fn first_xml_id(xml: &str) -> Option<u32> {
     xml_tag(xml, "id")?.trim().parse::<u32>().ok()
 }
 
-fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64), String> {
+fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64, i64), String> {
     let token = if !cfg.api_key.is_empty() {
         cfg.api_key.clone()
     } else {
@@ -1238,7 +1246,7 @@ fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64), String> {
         first_xml_id(&xml).ok_or_else(|| "no Worksnaps user found".to_string())?
     };
     let now = unix_now();
-    let from = ((now - 9 * 86_400) / 600) * 600;
+    let from = ((now - 45 * 86_400) / 600) * 600;
     let to = ((now / 600) + 1) * 600;
     let url = format!(
         "{base}/projects/{project_id}/time_entries.xml?user_ids={user_id}&from_timestamp={from}&to_timestamp={to}"
@@ -1247,7 +1255,27 @@ fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64), String> {
     Ok(parse_worksnaps_minutes(&xml, now))
 }
 
-fn hours_label(minutes: i64) -> String {
+fn hours_label(minutes: i64, decimal_places: u32) -> String {
+    let hours = minutes as f64 / 60.0;
+    let precision = decimal_places.min(2) as usize;
+    if precision == 0 {
+        format!("{}h", hours.round() as i64)
+    } else {
+        format!("{:.*}h", precision, hours)
+    }
+}
+
+fn compact_hours(minutes: i64, decimal_places: u32) -> String {
+    let hours = minutes as f64 / 60.0;
+    let precision = decimal_places.min(2) as usize;
+    if precision == 0 {
+        format!("{}", hours.round() as i64)
+    } else {
+        format!("{:.*}", precision, hours)
+    }
+}
+
+fn detail_hours(minutes: i64) -> String {
     if minutes % 60 == 0 {
         format!("{}h", minutes / 60)
     } else {
@@ -1255,32 +1283,119 @@ fn hours_label(minutes: i64) -> String {
     }
 }
 
-fn worksnaps_color(today_minutes: i64, week_minutes: i64, target_minutes: i64) -> u32 {
-    if today_minutes < 4 * 60 {
-        COLOR_RED
-    } else if week_minutes > target_minutes || today_minutes > 8 * 60 {
+fn leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn weekday_for_date(year: i32, month: u16, day: u16) -> i64 {
+    // Unix day zero was Thursday; SystemTime/dow uses Sunday = 0.
+    (civil_days(year, month, day) + 4).rem_euclid(7)
+}
+
+fn working_days_in_month(year: i32, month: u16) -> i64 {
+    (1..=days_in_month(year, month))
+        .filter(|&day| {
+            let dow = weekday_for_date(year, month, day);
+            (1..=5).contains(&dow)
+        })
+        .count() as i64
+}
+
+fn working_day(dow: i64) -> bool {
+    (1..=5).contains(&dow)
+}
+
+fn worksnaps_segment_colors(
+    today_minutes: i64,
+    week_minutes: i64,
+    month_minutes: i64,
+    weekly_target_minutes: i64,
+    today_dow: i64,
+) -> (u32, u32, u32) {
+    let daily = if working_day(today_dow) && today_minutes < 4 * 60 {
+        COLOR_WARN
+    } else if today_minutes > 8 * 60 {
         COLOR_YELLOW
     } else {
         COLOR_WHITE
-    }
+    };
+    let weekly_remaining = weekly_target_minutes - week_minutes;
+    let weekly = if today_dow == 4 && week_minutes < weekly_target_minutes && weekly_remaining > 18 * 60 {
+        COLOR_WARN
+    } else if week_minutes > weekly_target_minutes {
+        COLOR_YELLOW
+    } else {
+        COLOR_WHITE
+    };
+    let monthly = if month_minutes > 160 * 60 { COLOR_YELLOW } else { COLOR_WHITE };
+    (daily, weekly, monthly)
+}
+
+fn target_popup_line(label: &str, worked: i64, target: i64, suffix: &str) -> String {
+    let left = (target - worked).max(0);
+    let overtime = (worked - target).max(0);
+    format!(
+        "Worksnaps {label}: {} / {} target{}, {} left, {} overtime",
+        detail_hours(worked),
+        detail_hours(target),
+        suffix,
+        detail_hours(left),
+        detail_hours(overtime)
+    )
 }
 
 fn worksnaps_status(
     cfg: &IntegrationConfig,
-    data: Option<(i64, i64)>,
+    data: Option<(i64, i64, i64)>,
     error: Option<&str>,
 ) -> IntegrationStatus {
-    if let Some((today, week)) = data {
-        let target = (cfg.weekly_target_hours * 60.0).round() as i64;
-        let display = format!("{}/{}", hours_label(today), hours_label(week));
-        let color = worksnaps_color(today, week, target);
-        let popup = format!(
-            "Worksnaps: {} today / {} this week (target {}h)",
-            hours_label(today),
-            hours_label(week),
-            cfg.weekly_target_hours
-        );
-        IntegrationStatus { id: cfg.id.clone(), label: cfg.label.clone(), display, popup, color }
+    if let Some((today, week, month)) = data {
+        let weekly_target = (cfg.weekly_target_hours * 60.0).round() as i64;
+        let today_text = compact_hours(today, cfg.decimal_places);
+        let week_text = compact_hours(week, cfg.decimal_places);
+        let month_text = compact_hours(month, cfg.decimal_places);
+        let display = format!("{today_text}/{week_text}/{month_text}");
+        let today_dow = local_st(unix_now()).map(|st| st.dow as i64).unwrap_or(0);
+        let (daily_color, weekly_color, monthly_color) =
+            worksnaps_segment_colors(today, week, month, weekly_target, today_dow);
+        let now_parts = local_st(unix_now());
+        let (workdays, month_target) = now_parts
+            .map(|st| {
+                let days = working_days_in_month(st.year as i32, st.month);
+                (days, days * 8 * 60)
+            })
+            .unwrap_or((20, 160 * 60));
+        let daily_target = if working_day(today_dow) { 8 * 60 } else { 0 };
+        let popup = [
+            target_popup_line("today", today, daily_target, ""),
+            target_popup_line("week", week, weekly_target, ""),
+            target_popup_line("month", month, month_target, &format!(" ({workdays} workdays)")),
+        ]
+        .join("\n");
+        IntegrationStatus {
+            id: cfg.id.clone(),
+            label: cfg.label.clone(),
+            display,
+            popup,
+            color: COLOR_WHITE,
+            segments: vec![
+                (today_text, daily_color),
+                ("/".into(), COLOR_DIM),
+                (week_text, weekly_color),
+                ("/".into(), COLOR_DIM),
+                (month_text, monthly_color),
+            ],
+        }
     } else {
         IntegrationStatus {
             id: cfg.id.clone(),
@@ -1288,6 +1403,7 @@ fn worksnaps_status(
             display: "—".into(),
             popup: format!("Worksnaps: {}", error.unwrap_or("no data yet")),
             color: COLOR_DIM,
+            segments: Vec::new(),
         }
     }
 }
@@ -1297,7 +1413,7 @@ fn integration_worker() {
     let mut tick = 0u32;
     let mut refresh_seen = 0u64;
     let devin_live = Arc::new(Mutex::new(std::collections::HashMap::<String, DvnData>::new()));
-    let worksnaps_live = Arc::new(Mutex::new(std::collections::HashMap::<String, (i64, i64)>::new()));
+    let worksnaps_live = Arc::new(Mutex::new(std::collections::HashMap::<String, (i64, i64, i64)>::new()));
     let worksnaps_errors = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
     loop {
         let cfg = config_snapshot();
@@ -1366,6 +1482,7 @@ fn integration_worker() {
                     display: "—".into(),
                     popup: format!("{}: unknown integration type '{}'", integration.label, integration.kind),
                     color: COLOR_DIM,
+                    segments: Vec::new(),
                 },
             };
             statuses.push(status);
@@ -1513,30 +1630,30 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
             let white = 0x00FF_FFFFu32;
             // usage first, separator, then temps, then configured integrations
             let sep = 8i32;
-            let mut cells: Vec<(String, String, u32)> = vec![
-                ("CPU".into(), format!("{}%", cpu), if cpu >= 80 { warn } else { white }),
-                ("RAM".into(), format!("{}%", ram), if ram >= 80 { warn } else { white }),
-                ("GPU".into(), gtxt, if gpu >= 80 { warn } else { white }),
-                ("C:/".into(), format!("{}%", pct), if pct < 20 { warn } else { white }),
+            let mut cells: Vec<(String, String, u32, Vec<(String, u32)>)> = vec![
+                ("CPU".into(), format!("{}%", cpu), if cpu >= 80 { warn } else { white }, Vec::new()),
+                ("RAM".into(), format!("{}%", ram), if ram >= 80 { warn } else { white }, Vec::new()),
+                ("GPU".into(), gtxt, if gpu >= 80 { warn } else { white }, Vec::new()),
+                ("C:/".into(), format!("{}%", pct), if pct < 20 { warn } else { white }, Vec::new()),
                 ("W:/".into(), if wp >= 0 { format!("{}%", wp) } else { "—".into() },
-                 if wp < 0 { dim } else if wp < 20 { warn } else { white }),
-                ("CPU".into(), { let ct = CPU_TEMP.load(Relaxed); if ct >= 0 { format!("{}°", ct) } else { "—".into() } }, white),
-                ("GPU".into(), ttxt, white),
+                 if wp < 0 { dim } else if wp < 20 { warn } else { white }, Vec::new()),
+                ("CPU".into(), { let ct = CPU_TEMP.load(Relaxed); if ct >= 0 { format!("{}°", ct) } else { "—".into() } }, white, Vec::new()),
+                ("GPU".into(), ttxt, white, Vec::new()),
             ];
             if let Ok(statuses) = INTEGRATION_STATUSES.lock() {
                 for st in statuses.iter() {
-                    cells.push((st.label.clone(), st.display.clone(), st.color));
+                    cells.push((st.label.clone(), st.display.clone(), st.color, st.segments.clone()));
                 }
             }
             let weights: Vec<i32> = cells.iter()
-                .map(|(lbl, val, _)| (lbl.len().max(val.len()) as i32 + 2).max(5))
+                .map(|(lbl, val, _, _)| (lbl.len().max(val.len()) as i32 + 2).max(5))
                 .collect();
             let total_weight: i32 = weights.iter().sum::<i32>().max(1);
             let usable = (w - 2 * sep).max(1);
             let mut x = 2;
             let mut separators = Vec::new();
             let sb = CreateSolidBrush(0x0060_6060);
-            for (i, (lbl, val, col)) in cells.iter().enumerate() {
+            for (i, (lbl, val, col, segments)) in cells.iter().enumerate() {
                 let cw = if i as usize == cells.len() - 1 {
                     (w - x).max(20)
                 } else {
@@ -1548,8 +1665,24 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                 let mut rb = Rect { left: x0, top: rows_h / 2, right: x1, bottom: rows_h };
                 SetTextColor(dc, dim);
                 DrawTextW(dc, wide(lbl).as_ptr(), -1, &mut rt, 0x25);
-                SetTextColor(dc, *col);
-                DrawTextW(dc, wide(val).as_ptr(), -1, &mut rb, 0x25);
+                if segments.is_empty() {
+                    SetTextColor(dc, *col);
+                    DrawTextW(dc, wide(val).as_ptr(), -1, &mut rb, 0x25);
+                } else {
+                    let widths: Vec<i32> = segments.iter().map(|(text, _)| {
+                        let mut measure = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                        DrawTextW(dc, wide(text).as_ptr(), -1, &mut measure, 0x400 | 0x20);
+                        measure.right.max(1)
+                    }).collect();
+                    let total_width: i32 = widths.iter().sum();
+                    let mut tx = x0 + ((x1 - x0 - total_width) / 2).max(0);
+                    for ((text, segment_color), width) in segments.iter().zip(widths.iter()) {
+                        let mut part = Rect { left: tx, top: rb.top, right: (tx + width + 2).min(x1), bottom: rb.bottom };
+                        SetTextColor(dc, *segment_color);
+                        DrawTextW(dc, wide(text).as_ptr(), -1, &mut part, 0x24);
+                        tx += width;
+                    }
+                }
                 let meter = match i {
                     0 => cpu as i32,
                     1 => ram as i32,
@@ -1683,6 +1816,23 @@ fn save_worksnaps_token(token: &str) {
     INTEGRATION_REFRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn save_worksnaps_decimal_places(decimal_places: u32) {
+    let mut cfg = config_snapshot();
+    let Some(integration) = cfg
+        .integrations
+        .iter_mut()
+        .find(|integration| integration.kind == "worksnaps" || integration.id == "worksnaps")
+    else {
+        return;
+    };
+    integration.decimal_places = decimal_places.min(2);
+    let _ = sysmon_config::save(&config_path(), &cfg);
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        *cache = Some(cfg);
+    }
+    INTEGRATION_REFRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     use std::sync::atomic::Ordering::Relaxed;
     match msg {
@@ -1710,6 +1860,13 @@ unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                     }
                 }
                 save_settings();
+                let decimals_edit = GetDlgItem(hwnd, 205);
+                let mut decimals_buf = [0u16; 16];
+                GetWindowTextW(decimals_edit, decimals_buf.as_mut_ptr(), 16);
+                let decimals_end = decimals_buf.iter().position(|&c| c == 0).unwrap_or(16);
+                let decimals_text = String::from_utf16_lossy(&decimals_buf[..decimals_end]);
+                let decimal_places = decimals_text.trim().parse::<u32>().unwrap_or(0).min(2);
+                save_worksnaps_decimal_places(decimal_places);
                 let token_edit = GetDlgItem(hwnd, 204);
                 let mut token_buf = [0u16; 2048];
                 GetWindowTextW(token_edit, token_buf.as_mut_ptr(), 2048);
@@ -1786,31 +1943,39 @@ fn open_settings(owner: HWND) {
             SendMessageW(e, 0x30, font as usize, 1);
             e
         };
+        let cfg = config_snapshot();
+        let worksnaps_cfg = cfg
+            .integrations
+            .iter()
+            .find(|integration| integration.kind == "worksnaps" || integration.id == "worksnaps");
         let vals = [
             W_WIDTH.load(Relaxed).to_string(),
             W_XOFF.load(Relaxed).to_string(),
             W_FONTPC.load(Relaxed).to_string(),
             W_BARH.load(Relaxed).to_string(),
+            worksnaps_cfg.map(|integration| integration.decimal_places).unwrap_or(0).to_string(),
         ];
-        let rows = [("Width", &vals[0], 200), ("X offset", &vals[1], 201), ("Font %", &vals[2], 202), ("Bar h", &vals[3], 203)];
+        let rows = [
+            ("Width", &vals[0], 200),
+            ("X offset", &vals[1], 201),
+            ("Font %", &vals[2], 202),
+            ("Bar h", &vals[3], 203),
+            ("WRK dec", &vals[4], 205),
+        ];
         for (i, (lbl, val, id)) in rows.iter().enumerate() {
             let y = 12 + i as i32 * 28;
             mk(12, y, 90, 20, lbl, "STATIC", 0, 0);
             mk(110, y - 2, 60, 22, val, "EDIT", *id, 0x800);
         }
-        let cfg = config_snapshot();
-        let token = cfg
-            .integrations
-            .iter()
-            .find(|integration| integration.kind == "worksnaps" || integration.id == "worksnaps")
+        let token = worksnaps_cfg
             .map(|integration| integration.api_key.clone())
             .unwrap_or_default();
-        mk(12, 124, 90, 20, "WRK token", "STATIC", 0, 0);
-        let token_edit = mk(110, 122, 205, 22, &token, "EDIT", 204, 0x800);
+        mk(12, 154, 90, 20, "WRK token", "STATIC", 0, 0);
+        let token_edit = mk(110, 152, 205, 22, &token, "EDIT", 204, 0x800);
         SendMessageW(token_edit, 0xC5, 1024, 0); // EM_LIMITTEXT
         SendMessageW(token_edit, 0xCC, '*' as usize, 0); // EM_SETPASSWORDCHAR
-        mk(35, 164, 90, 26, "Apply", "BUTTON", 210, 0);
-        mk(140, 164, 90, 26, "Close", "BUTTON", 211, 0);
+        mk(35, 194, 90, 26, "Apply", "BUTTON", 210, 0);
+        mk(140, 194, 90, 26, "Close", "BUTTON", 211, 0);
         ShowWindow(h, 5);
         CFG_HWND.store(h as usize, Relaxed);
     }
@@ -1873,7 +2038,9 @@ fn popup_lines() -> Vec<String> {
         if gp >= 0 { format!(" GPU: {}% {}", gp, if gt >= 0 { format!("{} °C", gt) } else { String::new() }) } else { String::new() }));
     if let Ok(statuses) = INTEGRATION_STATUSES.lock() {
         for st in statuses.iter() {
-            v.push(st.popup.clone());
+            for line in st.popup.lines() {
+                v.push(line.to_string());
+            }
         }
     }
     v
@@ -2364,23 +2531,39 @@ mod tests {
             entry(1_796_983_801, 10),
             entry(1_796_920_801, 10)  // earlier the same Monday-starting week
         );
-        assert_eq!(parse_worksnaps_minutes(&xml, now), (20, 30));
+        assert_eq!(parse_worksnaps_minutes(&xml, now), (20, 30, 30));
     }
 
     #[test]
     fn formats_compact_hour_labels() {
-        assert_eq!(hours_label(300), "5h");
-        assert_eq!(hours_label(150), "2.5h");
+        assert_eq!(hours_label(300, 0), "5h");
+        assert_eq!(hours_label(150, 0), "3h");
+        assert_eq!(hours_label(150, 1), "2.5h");
+        assert_eq!(hours_label(151, 2), "2.52h");
+        assert_eq!(compact_hours(150, 0), "3");
+        assert_eq!(compact_hours(150, 1), "2.5");
     }
 
     #[test]
-    fn applies_worksnaps_color_rules() {
+    fn counts_month_workdays() {
+        assert_eq!(working_days_in_month(2026, 12), 23);
+        assert_eq!(working_days_in_month(2026, 2), 20);
+        assert_eq!(working_days_in_month(2024, 2), 21);
+        assert_eq!(weekday_for_date(2026, 12, 12), 6); // Saturday
+    }
+
+    #[test]
+    fn applies_worksnaps_segment_color_rules() {
         let target = 40 * 60;
-        assert_eq!(worksnaps_color(3 * 60 + 59, 30 * 60, target), COLOR_RED);
-        assert_eq!(worksnaps_color(4 * 60, 40 * 60, target), COLOR_WHITE);
-        assert_eq!(worksnaps_color(8 * 60, 30 * 60, target), COLOR_WHITE);
-        assert_eq!(worksnaps_color(5 * 60, 40 * 60 + 1, target), COLOR_YELLOW);
-        assert_eq!(worksnaps_color(8 * 60 + 1, 30 * 60, target), COLOR_YELLOW);
+        assert_eq!(worksnaps_segment_colors(3 * 60 + 59, 30 * 60, 0, target, 1).0, COLOR_WARN);
+        assert_eq!(worksnaps_segment_colors(3 * 60 + 59, 30 * 60, 0, target, 6).0, COLOR_WHITE);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 30 * 60, 0, target, 1).0, COLOR_WHITE);
+        assert_eq!(worksnaps_segment_colors(8 * 60 + 1, 30 * 60, 0, target, 1).0, COLOR_YELLOW);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 40 * 60 + 1, 0, target, 1).1, COLOR_YELLOW);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 21 * 60, 0, target, 4).1, COLOR_WARN);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 30 * 60, 0, target, 4).1, COLOR_WHITE);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 30 * 60, 160 * 60 + 1, target, 1).2, COLOR_YELLOW);
+        assert_eq!(worksnaps_segment_colors(4 * 60, 30 * 60, 160 * 60, target, 1).2, COLOR_WHITE);
     }
 
     #[test]
