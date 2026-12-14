@@ -51,7 +51,7 @@ impl Default for IntegrationConfig {
             project_id: 0,
             user_id: 0,
             weekly_target_hours: 40.0,
-            decimal_places: 0,
+            decimal_places: 2,
             api_key: String::new(),
         }
     }
@@ -100,7 +100,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            config_version: 4,
+            config_version: 5,
             widget: WidgetConfig::default(),
             integrations: vec![
                 IntegrationConfig {
@@ -206,6 +206,19 @@ fn migrate_config(cfg: &mut TrayConfig) -> bool {
         cfg.config_version = 4;
         changed = true;
     }
+    if cfg.config_version < 5 {
+        if let Some(integration) = cfg
+            .integrations
+            .iter_mut()
+            .find(|integration| integration.id == "worksnaps" || integration.kind == "worksnaps")
+        {
+            if integration.decimal_places == 0 {
+                integration.decimal_places = 2;
+            }
+        }
+        cfg.config_version = 5;
+        changed = true;
+    }
     changed
 }
 
@@ -247,7 +260,7 @@ mod tests {
         std::fs::write(&base, "\u{feff}{\"widget\":{\"width\":555}}").unwrap();
         let parsed = load_or_default(base.to_str().unwrap());
         assert_eq!(parsed.widget.width, 555);
-        assert_eq!(parsed.config_version, 4);
+        assert_eq!(parsed.config_version, 5);
         assert!(parsed
             .actions
             .iter()
@@ -257,6 +270,28 @@ mod tests {
             .iter()
             .any(|action| action.id == "video-toolkit"
                 && action.path == r"{exe_dir}\tools\video_toolkit\VideoToolkit.exe"));
+
+        let migration = std::env::temp_dir().join(format!(
+            "desk-utils-config-test-{}-v4.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &migration,
+            r#"{"config_version":4,"integrations":[{"id":"worksnaps","type":"worksnaps","decimal_places":0}]}"#,
+        )
+        .unwrap();
+        let migrated = load_or_default(migration.to_str().unwrap());
+        assert_eq!(migrated.config_version, 5);
+        assert_eq!(
+            migrated
+                .integrations
+                .iter()
+                .find(|integration| integration.id == "worksnaps")
+                .unwrap()
+                .decimal_places,
+            2
+        );
+        let _ = std::fs::remove_file(&migration);
 
         let mut edited = parsed.clone();
         edited.actions.retain(|action| action.id != "dts-to-ac3");
