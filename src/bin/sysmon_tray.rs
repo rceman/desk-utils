@@ -1256,21 +1256,18 @@ fn fetch_worksnaps(cfg: &IntegrationConfig) -> Result<(i64, i64, i64), String> {
 }
 
 fn decimal_hours_label(minutes: i64, decimal_places: u32) -> String {
-    let hours = minutes as f64 / 60.0;
-    let precision = decimal_places.min(2) as usize;
+    let precision = decimal_places.min(1) as usize;
     if precision == 0 {
-        return format!("{}h", hours.round() as i64);
+        return format!("{}h", (minutes + 30) / 60);
     }
-    let mut text = format!("{:.*}", precision, hours);
-    if text.contains('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
+    let tenths = (minutes + 3) / 6;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole}h")
+    } else {
+        format!("{whole}.{frac}h")
     }
-    format!("{text}h")
 }
 
 fn hours_label(minutes: i64, decimal_places: u32) -> String {
@@ -1854,7 +1851,7 @@ fn save_worksnaps_decimal_places(decimal_places: u32) {
     else {
         return;
     };
-    integration.decimal_places = decimal_places.min(2);
+    integration.decimal_places = decimal_places.min(1);
     let _ = sysmon_config::save(&config_path(), &cfg);
     if let Ok(mut cache) = CONFIG_CACHE.lock() {
         *cache = Some(cfg);
@@ -1894,7 +1891,7 @@ unsafe extern "system" fn cfg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                 GetWindowTextW(decimals_edit, decimals_buf.as_mut_ptr(), 16);
                 let decimals_end = decimals_buf.iter().position(|&c| c == 0).unwrap_or(16);
                 let decimals_text = String::from_utf16_lossy(&decimals_buf[..decimals_end]);
-                let decimal_places = decimals_text.trim().parse::<u32>().unwrap_or(2).min(2);
+                let decimal_places = decimals_text.trim().parse::<u32>().unwrap_or(1).min(1);
                 save_worksnaps_decimal_places(decimal_places);
                 let token_edit = GetDlgItem(hwnd, 204);
                 let mut token_buf = [0u16; 2048];
@@ -1982,7 +1979,7 @@ fn open_settings(owner: HWND) {
             W_XOFF.load(Relaxed).to_string(),
             W_FONTPC.load(Relaxed).to_string(),
             W_BARH.load(Relaxed).to_string(),
-            worksnaps_cfg.map(|integration| integration.decimal_places).unwrap_or(2).to_string(),
+            worksnaps_cfg.map(|integration| integration.decimal_places).unwrap_or(1).to_string(),
         ];
         let rows = [
             ("Width", &vals[0], 200),
@@ -2568,11 +2565,11 @@ mod tests {
         assert_eq!(hours_label(300, 0), "5h");
         assert_eq!(hours_label(150, 0), "3h");
         assert_eq!(hours_label(150, 1), "2.5h");
-        assert_eq!(hours_label(151, 2), "2.52h");
+        assert_eq!(hours_label(151, 2), "2.5h");
         assert_eq!(compact_hours(150, 0), "3h");
         assert_eq!(compact_hours(150, 1), "2.5h");
         assert_eq!(compact_hours(30, 2), "0.5h");
-        assert_eq!(compact_hours(15, 2), "0.25h");
+        assert_eq!(compact_hours(15, 2), "0.3h");
         assert_eq!(compact_hours(120, 2), "2h");
     }
 

@@ -84,8 +84,8 @@ $env:WORKSNAPS_API_KEY = '<token>'
 ```
 
 The widget cell is compact `WORKSNAPS day/week/month` in decimal hours
-(for example `0.5h/35h/123h`). **Widget settings** exposes `WRK dec` (`2` by default,
-`0`/`1`/`2` for decimal places); trailing zeroes are trimmed, so 30 minutes renders
+(for example `0.5h/35h/123h`). **Widget settings** exposes `WRK dec` (`1` by default,
+`0`/`1` for decimal places); trailing zeroes are trimmed, so 30 minutes renders
 as `0.5h` rather than being rounded to `1h`. Day/week/month segments are colored independently:
 orange for a workday daily warning under 4h or the Thursday weekly warning when
 40h can no longer be closed with 18h over the next two days; yellow for daily
